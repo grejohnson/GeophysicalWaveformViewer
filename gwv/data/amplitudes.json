@@ -1,0 +1,57 @@
+{
+  "_comment": [
+    "Amplitude measurement configuration — read by the manual Measure",
+    "Amplitude dialog AND the AutoAmp batch button.  Edit and restart GWV",
+    "(or reopen the dialog) to apply.  Malformed entries are reported on",
+    "the console and ignored; GWV falls back to built-in defaults.",
+    "",
+    "auto — AutoAmp batch settings only:",
+    "  min_snr  : skip a measurement whose SNR is below this (0 = keep all)",
+    "  existing : what to do when an (arrival, amptype) row already exists —",
+    "             'skip' leaves it untouched, 'update' overwrites in place",
+    "",
+    "defaults — one entry per measurement method:",
+    "  window     : [pre, post] seconds relative to the pick time.",
+    "               A5_2 example: [-0.5, 5.5] = 0.5 s before to 5.5 s after.",
+    "  prefilt    : [f1, f2, f3, f4] Hz corners that stabilize the response",
+    "               deconvolution at the spectral edges.  NOT a bandpass —",
+    "               leave alone unless deconvolution rings.  Clamped to",
+    "               Nyquist at runtime.",
+    "  postfilter : [flo, fhi] Hz zero-phase bandpass defining the",
+    "               measurement passband (A5_2: the IDC 0.8-4.5 Hz band).",
+    "               null = broadband, no post filter.",
+    "",
+    "overrides — sparse per-station/channel tuning, checked top to bottom:",
+    "  sta / chan / method : glob patterns ('I53*', 'BH?', 'A5_2').",
+    "                        Omit a key to match everything.",
+    "  Only the parameters present in a rule (window / prefilt /",
+    "  postfilter) replace the default; everything else is inherited.",
+    "  Later rules win, so put broad rules first and exceptions after:",
+    "    { \"sta\": \"STA\", \"chan\": \"SH?\", \"method\": \"A5_2\",",
+    "      \"window\": [-0.5, 8.0] }",
+    "  stretches station STA's short-period A5/2 windows to 8 s but keeps the",
+    "  standard band; all other stations keep the plain defaults.",
+    "",
+    "Methods: A5_2 (mb, IDC) | ALG (Lg 3rd-largest swing) |",
+    "         MB_BB (mB, IASPEI Vmax) | WA (ML) | PGV |",
+    "         VPP (max peak-to-peak velocity, full swing) |",
+    "         DISP_PEAK | PRES_PEAK (infrasound) | RMS_PRES (infrasound)"
+  ],
+  "auto": {
+    "min_snr": 0.0,
+    "existing": "skip"
+  },
+  "defaults": {
+    "A5_2":      { "window": [-0.5,  5.5], "prefilt": [0.200, 0.400,  8.0, 10.0], "postfilter": [0.80,  4.5] },
+    "ALG":       { "window": [ 0.0, 10.0], "prefilt": [0.200, 0.400,  8.0, 10.0], "postfilter": [0.50,  5.0] },
+    "MB_BB":     { "window": [-0.5, 30.0], "prefilt": [0.010, 0.020,  8.0, 10.0], "postfilter": [0.033, 5.0] },
+    "WA":        { "window": [-0.5, 30.0], "prefilt": [0.005, 0.010, 45.0, 50.0], "postfilter": null },
+    "PGV":       { "window": [-0.5,  5.0], "prefilt": [0.050, 0.100, 25.0, 30.0], "postfilter": [0.10, 20.0] },
+    "VPP":       { "window": [-2.0, 18.0], "prefilt": [0.500, 1.000, 120.0, 150.0], "postfilter": [2.00, 100.0] },
+    "DISP_PEAK": { "window": [-0.5,  5.0], "prefilt": [0.050, 0.100,  4.0,  5.0], "postfilter": [0.50,  2.5] },
+    "PRES_PEAK": { "window": [-0.1, 10.0], "prefilt": [0.005, 0.010, 45.0, 50.0], "postfilter": null },
+    "RMS_PRES":  { "window": [-0.5, 10.0], "prefilt": [0.005, 0.010, 45.0, 50.0], "postfilter": null }
+  },
+  "overrides": [
+  ]
+}

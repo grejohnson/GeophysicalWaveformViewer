@@ -1,0 +1,13 @@
+*.sac
+*.SAC
+*.mseed
+*.seed
+*.w
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+gwv.log
+*.swp
+UserManual/
+tests/

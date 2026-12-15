@@ -1,0 +1,453 @@
+{
+ "_comment": [
+  "Magnitude correction method — GWV scans gwv/data/magnitudes/*.json at",
+  "startup; drop a new .json in this directory to add a method to the",
+  "Magnitude dialog.  Malformed files are skipped with a console warning.",
+  "",
+  "name         : label shown in the Method combo",
+  "magtype      : magnitude type stored in netmag/stamag (mb, mB, mb_lg, ...)",
+  "origin_mb    : true = this method defaults the 'Set origin.mb' checkbox on",
+  "citation / formula / amp_convention / notes : documentation only",
+  "amptype      : amplitude rows this method consumes (A5/2, Vmax, AML, ...)",
+  "measure      : 'A_over_T' (displacement A/T) or 'V_over_2pi' (velocity Vmax/2pi)",
+  "input_units  : required units of stored amplitude rows ('nm' or 'nm/s');",
+  "               rows in other units are excluded with a red reason in the table",
+  "amp_units    : units the original scale expects — unit_offset does the conversion",
+  "unit_offset  : log10 offset added to log10(A/T), e.g. -3.0 converts GWV nm",
+  "               input to a micron-based scale",
+  "default_delta_min : initial distance gate (deg) when the method is selected",
+  "valid_depth_km    : [min, max] source depth range of the correction",
+  "phases       : phases this method is calibrated for (glob patterns);",
+  "               other phases are computed but unchecked by default —",
+  "               re-check a row to include it anyway.  Omit = no gate.",
+  "fallback_phases : accepted only when the station has NO 'phases' row,",
+  "               e.g. Pn stands in for P near the crossover distance",
+  "               (the distance gate still applies)",
+  "correction   : type 'table' with delta_deg[] (rows), depth_km[] (columns)",
+  "               and the q[][] grid; null q entries = undefined (excluded)"
+ ],
+ "name": "Gutenberg-Richter (1956) mB",
+ "phases": ["P"],
+ "fallback_phases": ["Pn"],
+ "magtype": "mB",
+ "citation": "Gutenberg, B., and C.F. Richter (1956). Magnitude and energy of earthquakes, Annali di Geofisica, 9(1), 1-15 (reprinted Ann. Geophys. 53(1), 7-12, 2010, doi:10.4401/ag-4588). Table 2 (Values of Q for shallow shocks), PZ column. Measurement per Bormann, P., and J. Saul (2008). The new IASPEI standard broadband magnitude mB, Seismol. Res. Lett., 79(5), 698-705.",
+ "formula": "mB = log10(Vmax/2pi) + unit_offset + Q(delta)",
+ "amptype": "Vmax",
+ "measure": "V_over_2pi",
+ "input_units": "nm/s",
+ "amp_units": "um/s",
+ "amp_convention": "peak broadband ground velocity, periods 0.2-30 s",
+ "unit_offset": -3.0,
+ "default_delta_min": 20.0,
+ "valid_depth_km": [
+  0.0,
+  70.0
+ ],
+ "notes": "True broadband mB per the IASPEI mB_BB convention: Vmax is peak ground velocity on the broadband trace (0.2-30 s), and Vmax/2pi = (A/T) at the time of maximum velocity, so GR's original A/T-based Q applies unchanged. Consumes GWV MB_BB (Vmax) amplitude rows, NOT short-period A5/2 - feeding 1 s SP amplitudes into this Q would give a biased hybrid. Unified magnitude m for SHALLOW shocks (GR shallow class h < 70 km); depth-dependent Q(delta,h) exists only as contour charts (Figs 3-5) - not digitized. GR expect A/T in MICRONS/s (unit_offset -3 converts GWV nm/s input). Q anchored by eq. (5): m - 7.0 = log(A/T) at delta = 90. GR note the calculation is unreliable below delta = 20. P dies into the core shadow beyond 118 (PP/SH columns not included).",
+ "correction": {
+  "type": "table",
+  "delta_deg": [
+   16.0,
+   17.0,
+   18.0,
+   19.0,
+   20.0,
+   21.0,
+   22.0,
+   23.0,
+   24.0,
+   25.0,
+   26.0,
+   27.0,
+   28.0,
+   29.0,
+   30.0,
+   31.0,
+   32.0,
+   33.0,
+   34.0,
+   35.0,
+   36.0,
+   37.0,
+   38.0,
+   39.0,
+   40.0,
+   41.0,
+   42.0,
+   43.0,
+   44.0,
+   45.0,
+   46.0,
+   47.0,
+   48.0,
+   49.0,
+   50.0,
+   51.0,
+   52.0,
+   53.0,
+   54.0,
+   55.0,
+   56.0,
+   57.0,
+   58.0,
+   59.0,
+   60.0,
+   61.0,
+   62.0,
+   63.0,
+   64.0,
+   65.0,
+   66.0,
+   67.0,
+   68.0,
+   69.0,
+   70.0,
+   71.0,
+   72.0,
+   73.0,
+   74.0,
+   75.0,
+   76.0,
+   77.0,
+   78.0,
+   79.0,
+   80.0,
+   81.0,
+   82.0,
+   83.0,
+   84.0,
+   85.0,
+   86.0,
+   87.0,
+   88.0,
+   89.0,
+   90.0,
+   91.0,
+   92.0,
+   93.0,
+   94.0,
+   95.0,
+   96.0,
+   97.0,
+   98.0,
+   99.0,
+   100.0,
+   101.0,
+   102.0,
+   103.0,
+   104.0,
+   105.0,
+   106.0,
+   107.0,
+   108.0,
+   109.0,
+   110.0,
+   112.0,
+   114.0,
+   116.0,
+   118.0
+  ],
+  "depth_km": [
+   0.0
+  ],
+  "q": [
+   [
+    5.9
+   ],
+   [
+    5.9
+   ],
+   [
+    5.9
+   ],
+   [
+    6.0
+   ],
+   [
+    6.0
+   ],
+   [
+    6.1
+   ],
+   [
+    6.2
+   ],
+   [
+    6.3
+   ],
+   [
+    6.3
+   ],
+   [
+    6.5
+   ],
+   [
+    6.4
+   ],
+   [
+    6.5
+   ],
+   [
+    6.6
+   ],
+   [
+    6.6
+   ],
+   [
+    6.6
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.6
+   ],
+   [
+    6.5
+   ],
+   [
+    6.5
+   ],
+   [
+    6.4
+   ],
+   [
+    6.4
+   ],
+   [
+    6.5
+   ],
+   [
+    6.5
+   ],
+   [
+    6.5
+   ],
+   [
+    6.5
+   ],
+   [
+    6.7
+   ],
+   [
+    6.8
+   ],
+   [
+    6.9
+   ],
+   [
+    6.9
+   ],
+   [
+    6.8
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.7
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.9
+   ],
+   [
+    7.0
+   ],
+   [
+    6.9
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    6.9
+   ],
+   [
+    6.9
+   ],
+   [
+    6.9
+   ],
+   [
+    6.9
+   ],
+   [
+    6.8
+   ],
+   [
+    6.8
+   ],
+   [
+    6.9
+   ],
+   [
+    6.9
+   ],
+   [
+    6.9
+   ],
+   [
+    6.8
+   ],
+   [
+    6.7
+   ],
+   [
+    6.8
+   ],
+   [
+    6.9
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    6.9
+   ],
+   [
+    7.0
+   ],
+   [
+    7.1
+   ],
+   [
+    7.0
+   ],
+   [
+    7.0
+   ],
+   [
+    7.1
+   ],
+   [
+    7.1
+   ],
+   [
+    7.2
+   ],
+   [
+    7.1
+   ],
+   [
+    7.2
+   ],
+   [
+    7.3
+   ],
+   [
+    7.4
+   ],
+   [
+    7.5
+   ],
+   [
+    7.5
+   ],
+   [
+    7.4
+   ],
+   [
+    7.3
+   ],
+   [
+    7.4
+   ],
+   [
+    7.5
+   ],
+   [
+    7.6
+   ],
+   [
+    7.7
+   ],
+   [
+    7.8
+   ],
+   [
+    7.9
+   ],
+   [
+    7.9
+   ],
+   [
+    8.0
+   ],
+   [
+    8.1
+   ],
+   [
+    8.2
+   ],
+   [
+    8.6
+   ],
+   [
+    8.8
+   ],
+   [
+    9.0
+   ]
+  ]
+ }
+}

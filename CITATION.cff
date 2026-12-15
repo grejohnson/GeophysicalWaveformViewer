@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use GWV in published research, please cite it as below."
+type: software
+title: "Geophysical Waveform Viewer (GWV): An analyst workstation for geophysical waveform data"
+authors:
+  - family-names: Johnson
+    given-names: Gregory A.
+version: 1.0.0
+date-released: 2026-12-16
+license: BSD-3-Clause
+repository-code: "https://github.com/grejohnson/GeophysicalWaveformViewer"
+url: "https://github.com/grejohnson/GeophysicalWaveformViewer"
+abstract: >-
+  An interactive analyst workstation for geophysical waveform data (seismic,
+  infrasound, hydroacoustic, audio, and any format ObsPy can read):
+  multi-lane record section, phase picking and AutoPick, event location,
+  amplitude and magnitude measurement, FK array processing, 3-component
+  polarization, first-motion focal mechanisms, cross-correlation, and a
+  CSS 3.0 database, with FDSN and bulletin downloads.
+keywords:
+  - seismology
+  - infrasound
+  - hydroacoustics
+  - waveform analysis
+  - phase picking
+  - event location
+  - array processing
+  - polarization
+  - CSS 3.0
