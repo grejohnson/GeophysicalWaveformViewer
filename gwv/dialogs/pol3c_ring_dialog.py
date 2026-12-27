@@ -44,6 +44,8 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QSplitter, QTableWidgetItem,
 )
 
+from PySide6.QtGui import QValidator
+
 from .. import state as _st
 from .. import theme
 from ..analysis import pol3c
@@ -53,6 +55,35 @@ PANEL = 112                     # px — fixed panel size (never scaled)
 from .autopick import FIRST_P, FIRST_P_NAMES   # one first arrival, named by distance
 PHASES = [FIRST_P, "P", "Pg", "Pn", "Pb", "p"]
 
+
+
+class _ClampSpin(QDoubleSpinBox):
+    """QDoubleSpinBox that accepts any typed number and clamps it to the
+    range on Enter/focus-out.  Qt's default blocks a keystroke that cannot
+    start an in-range value and silently reverts out-of-range entries —
+    which made e.g. Vs = 0.6 impossible and looked like the box ignoring
+    input."""
+
+    def _num(self, text):
+        t = text
+        if self.suffix():
+            t = t.replace(self.suffix(), '')
+        if self.prefix():
+            t = t.replace(self.prefix(), '')
+        return float(t.strip())
+
+    def validate(self, text, pos):
+        try:
+            self._num(text)
+            return (QValidator.State.Acceptable, text, pos)
+        except ValueError:
+            return super().validate(text, pos)
+
+    def valueFromText(self, text):
+        try:
+            return min(self.maximum(), max(self.minimum(), self._num(text)))
+        except ValueError:
+            return self.value()
 
 def _phase_names(phase):
     """Pick names that count for the ring's *phase* choice."""
@@ -196,6 +227,10 @@ def _cut(tr, t0, t1, fmin, fmax):
 
 
 MIN_F_DEFAULT = 4.0      # F ≈ 1 + SNR — below this a window is noise
+# PROTOTYPE (off by default): back-azimuth from the two-signal P + Ps plane
+# with the P-onset sign (pol3c.two_signal_baz).  Always computed and shown in
+# a station's detail; replaces the 1-signal BAZ only when this is on.
+_TWO_SIGNAL = [False]
 SIGMA_MODEL_DEFAULT = 5.0  # deg — structure/site BAZ scatter, in quadrature
 
 
@@ -479,10 +514,21 @@ def _analyze_group(group, phase, prm, vs, vp, picks_only, lat, lon, ctx=None):
         # the top combinations' BAZ spread goes into σ
         pol['sigma_window'] = pol['sigma']
         pol['sigma'] = float(min(90.0, math.hypot(pol['sigma'], search['spread'])))
+    sr_ = cuts[0].stats.sampling_rate
+    ps = pol3c.two_signal_baz(z, n, e, sr_, int(round(before * sr_)),
+                              band=(fmin, fmax))
+    if _TWO_SIGNAL[0] and ps is not None:
+        # prototype on: P + Ps plane axis, P-onset sign; σ stays the
+        # window statistic (+ search spread) of the 1-signal estimate
+        pol['baz_1sig'] = pol['baz']
+        pol['baz'] = ps['baz']
+        _b = math.radians(ps['baz'])
+        pol['sx'] = float(pol['p'] * math.sin(_b))
+        pol['sy'] = float(pol['p'] * math.cos(_b))
     snr = (search or {}).get('snr')
     if snr is None:
         snr = _window_snr(trs, t_ref, t0, t1, fmin, fmax)
-    pw, ax = pol3c.slowness_map(pol['cov'], vs=vs, smax=pol3c.SMAX_DEFAULT, n=61)
+    pw, ax = pol3c.slowness_map(pol['cov'], vs=vs, smax=pol3c.panel_smax(vs), n=61)
     _dbg(2, f"  [POL3C] {label} {src} az={esaz:.0f} d={dist:.0f} "
             f"baz={pol['baz']:.1f} pred={baz_pred:.1f} σ={pol['sigma']:.1f} "
             f"SNR {snr if snr is not None else float('nan'):.1f} F {pol['F']:.1f}  win -{before:g}/+{after:g} {fmin:g}-{fmax:g} Hz")
@@ -498,6 +544,7 @@ def _analyze_group(group, phase, prm, vs, vp, picks_only, lat, lon, ctx=None):
         'search': search,
         'snr': snr,
         'phase_used': phase_used,
+        'ps': ps,
     }, None
 
 
@@ -1114,7 +1161,8 @@ class RingCanvas(QWidget):
         vp_r = (1.0 / self.vp) / smax * R
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(_col('FG_DIM', 0.6), 1, Qt.PenStyle.DashLine))
-        p.drawEllipse(mc, vp_r, vp_r)
+        if vp_r <= R * 1.42:                 # only while it fits the panel
+            p.drawEllipse(mc, vp_r, vp_r)
         p.setPen(QPen(_col('FG_DIM', 0.35), 1))
         p.drawLine(QPointF(mc.x() - R, mc.y()), QPointF(mc.x() + R, mc.y()))
         p.drawLine(QPointF(mc.x(), mc.y() - R), QPointF(mc.x(), mc.y() + R))
@@ -1277,7 +1325,7 @@ def pol3c_ring_dialog():
     small = QFont("Arial", 10)
 
     def _spin(v, lo, hi, step, dec, suffix=""):
-        sb = QDoubleSpinBox()
+        sb = _ClampSpin()
         sb.setRange(lo, hi)
         sb.setSingleStep(step)
         sb.setDecimals(dec)
@@ -1302,11 +1350,19 @@ def pol3c_ring_dialog():
     after = _spin(2.0, 0.2, 60.0, 0.5, 1, " s")
     fmin = _spin(1.0, 0.1, 20.0, 0.5, 1, " Hz")
     fmax = _spin(8.0, 0.2, 40.0, 0.5, 1, " Hz")
-    vs = _spin(pol3c.VS_DEFAULT, 1.0, 5.0, 0.05, 2, "")
-    vp = _spin(pol3c.VP_DEFAULT, 3.0, 9.0, 0.1, 2, "")
+    # Near-surface velocities: sediment sites (e.g. Mississippi Embayment,
+    # Vs ~0.4–0.8 km/s) need values far below bedrock — the old 1.0 / 3.0
+    # floors made them impossible to enter.
+    vs = _spin(pol3c.VS_DEFAULT, 0.1, 5.0, 0.05, 2, "")
+    vp = _spin(pol3c.VP_DEFAULT, 0.3, 9.0, 0.1, 2, "")
     vs.setToolTip("Near-surface S velocity (km/s) for the Wiechert\n"
-                  "free-surface correction p = sin(ī/2)/Vs")
-    vp.setToolTip("p > 1/Vp is impossible for P — flagged")
+                  "free-surface correction p = sin(ī/2)/Vs.\n"
+                  "Use the velocity right under the sensor: ~3.3 on hard rock,\n"
+                  "~0.4–0.8 on thick sediments (e.g. Mississippi Embayment) —\n"
+                  "too high a value makes every P look near-vertical\n"
+                  "(tiny slowness, 'infinite' apparent velocity).")
+    vp.setToolTip("Near-surface P velocity (km/s): p > 1/Vp is impossible\n"
+                  "for P — flagged.  ~6 on hard rock, ~1.6–2.0 on sediments.")
     min_snr = _spin(MIN_F_DEFAULT - 1.0, 0.5, 100.0, 0.5, 1, "")
     min_snr.setToolTip("Minimum signal-to-noise ratio for a station to enter the\n"
                        "fit.  Below it the window is mostly noise: the panel is\n"
@@ -1362,13 +1418,31 @@ def pol3c_ring_dialog():
     search_cb.toggled.connect(_search_toggled)
     _search_toggled(True)
     g.addWidget(search_cb, 5, 0, 1, 4)
+    ps_cb = QCheckBox("P+Ps subspace (prototype)")
+    ps_cb.setFont(small)
+    ps_cb.setChecked(_TWO_SIGNAL[0])
+    ps_cb.setToolTip(
+        "PROTOTYPE — for sediment sites where P arrives nearly vertically.\n"
+        "Back-azimuth axis from the plane of the P and the sediment-base\n"
+        "P-to-S conversion (the weakest 3C eigenvector = transverse), and\n"
+        "the direction from the P onset only (first half period, up ↔ away)\n"
+        "instead of the whole window.  Ridgely 2026-12-26: flips 14 → 8,\n"
+        "within 45° 29 → 34 of 45 (1–8 Hz).  Unchecked = unchanged method.\n"
+        "Click Compute after changing.")
+
+    def _ps_toggled(on):
+        _TWO_SIGNAL[0] = bool(on)
+        status.setText("P+Ps subspace " + ("ON" if on else "off")
+                       + " — click Compute to apply.")
+    ps_cb.toggled.connect(_ps_toggled)
+    g.addWidget(ps_cb, 6, 0, 1, 4)
     ring_log = _spin(RING_LOG_DEFAULT, 1.5, 1000.0, 1.0, 1, "×")
     ring_log.setToolTip("Outer ring radius = distance: straight-line, or\n"
                         "logarithmic when the farthest station is more than\n"
                         "this many times farther than the closest.")
-    g.addWidget(_l("Ring log if far/near >"), 6, 0, 1, 2)
-    g.addWidget(ring_log, 6, 2, 1, 2)
-    g.addWidget(compute_btn, 7, 0, 1, 4)
+    g.addWidget(_l("Ring log if far/near >"), 7, 0, 1, 2)
+    g.addWidget(ring_log, 7, 2, 1, 2)
+    g.addWidget(compute_btn, 8, 0, 1, 4)
     fit_row = QHBoxLayout()
     shift_w = ShiftArrow()
     fit_lbl = QLabel("")
@@ -1377,12 +1451,12 @@ def pol3c_ring_dialog():
     fit_lbl.setStyleSheet("background:transparent;")
     fit_row.addWidget(shift_w)
     fit_row.addWidget(fit_lbl, 1)
-    g.addLayout(fit_row, 8, 0, 1, 4)
+    g.addLayout(fit_row, 9, 0, 1, 4)
     status = QLabel("")
     status.setFont(QFont("Arial", 9))
     status.setWordWrap(True)
     status.setStyleSheet(f"color:{theme.get('FG_DIM')}; background:transparent;")
-    g.addWidget(status, 9, 0, 1, 4)
+    g.addWidget(status, 10, 0, 1, 4)
 
     # ── detail pane (right) ──────────────────────────────────────────────────
     import pyqtgraph as pg
@@ -1515,12 +1589,13 @@ def pol3c_ring_dialog():
         plot.clear()
         _rvs = (state['res'] or {}).get('params', {}).get('vs', vs.value())
         pw, ax = pol3c.slowness_map(pol['cov'], vs=_rvs,
-                                    smax=pol3c.SMAX_DEFAULT, n=121)
+                                    smax=pol3c.panel_smax(_rvs), n=121)
         # RGBA (transparent outside the physical disk); ImageItem is [x, y]
         img = pg.ImageItem(np.ascontiguousarray(_map_rgba(pw).transpose(1, 0, 2)))
         sm = float(ax[-1])
         img.setRect(QRectF(-sm, -sm, 2 * sm, 2 * sm))
         plot.addItem(img)
+        plot.setRange(xRange=(-sm, sm), yRange=(-sm, sm), padding=0.02)
         vpv = vp.value()
         for r_, sty in ((1.0 / vpv, Qt.PenStyle.DashLine),):
             th = np.linspace(0, 2 * np.pi, 181)
@@ -1567,7 +1642,14 @@ def pol3c_ring_dialog():
             f"{'' if pol['p_ok'] else '  (> 1/Vp!)'}<br>"
             f"rectilinearity {pol['rect']:.2f}  SNR {station_snr(s):.1f} "
             f"(signal / {NOISE_LEN:g} s pre-pick noise)  F {pol['F']:.1f}<br>"
-            f"orientation: {orient} ({s['hang'][0]:.0f}°/{s['hang'][1]:.0f}°)")
+            f"orientation: {orient} ({s['hang'][0]:.0f}°/{s['hang'][1]:.0f}°)"
+            + ((f"<br>P+Ps plane (prototype): BAZ {s['ps']['baz']:.1f}° "
+                f"(res {float(pol3c.wrap180(s['ps']['baz'] - s['baz_pred'])):+.1f}°), "
+                f"λ2/λ3 {s['ps']['l23']:.1f}, {s['ps']['n_sig']} signal(s), "
+                f"axis from {s['ps']['axis_src']}, sign from P onset "
+                f"(c {s['ps']['c_p']:+.2f})"
+                + (f"  · 1-signal BAZ {pol['baz_1sig']:.1f}°" if 'baz_1sig' in pol else ""))
+               if s.get('ps') else ""))
 
     def _on_select(members):
         if len(members) == 1:
@@ -2004,7 +2086,7 @@ def pol3c_ring_dialog():
                     sta=s['sta'], chan=arrival_chan(s['z_tr']),
                     time_epoch=round(res_['time'], 3), phase=ph_,
                     uncertainty=round(res_['deltim'], 3),
-                    snr=round(res_['snr_raw'], 3), auth=AP_AUTH,
+                    snr=round(res_['snr'], 3), auth=AP_AUTH,
                     filt=f"BP {res_['band'][0]:g}-{res_['band'][1]:g} Hz",
                     state='d', loc=s['loc'] or '')
                 # timedef 'n': an unreviewed AutoPick time must not move

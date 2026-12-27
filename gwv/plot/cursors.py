@@ -159,7 +159,8 @@ def toggle_dual_cursor():
 # with lat/lon/time, and any arrivals (ARIDs) picked on the slot.
 
 _HOVER = {'pos': None, 'timer': None, 'proxy': None, 'enabled': True,
-          'popup': None, 'lane': None}
+          'popup': None, 'lane': None, 'shown_at': None}
+_HOVER_JITTER_PX = 12   # cursor drift (scene px) tolerated while popup is up
 
 
 def set_hover_info_enabled(on: bool):
@@ -234,12 +235,17 @@ def _on_hover_moved(event):
     pos = event[0]
     lane_now = _lane_at(pos)
 
-    # Popup showing: stays up while the cursor remains on the same lane —
-    # dismissed by a lane change, leaving the plot, or any click.
+    # Popup showing: stays up only while the cursor rests near where it
+    # appeared (small jitter allowed) — moving off, a lane change, leaving
+    # the plot or any click dismisses it, and the dwell re-arms at the new
+    # spot.  (Same-lane stickiness made it follow nothing with 1–2 tall
+    # lanes: the whole canvas is one lane.)
     lbl = _HOVER['popup']
     if lbl is not None and lbl.isVisible():
-        if lane_now == _HOVER['lane']:
-            return   # same lane — leave it alone
+        _at = _HOVER.get('shown_at')
+        if (lane_now == _HOVER['lane'] and _at is not None
+                and (pos - _at).manhattanLength() < _HOVER_JITTER_PX):
+            return   # still resting — leave it alone
         _hide_hover_popup()
 
     if lane_now is None:
@@ -289,6 +295,7 @@ def _show_hover_info():
     lbl.move(QCursor.pos() + QPoint(14, 14))
     lbl.show()
     _HOVER['lane'] = lane
+    _HOVER['shown_at'] = pos
 
 
 def _esc(s) -> str:

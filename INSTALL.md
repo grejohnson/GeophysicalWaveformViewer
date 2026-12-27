@@ -123,3 +123,15 @@ GWV_DEBUG=5 python -m gwv
 ```
 
 Debug levels: 1–2 (errors/warnings), 3–4 (lifecycle events), 5–6 (per-operation detail), 7–10 (hot-path spam).
+
+---
+
+## Data download limits (EarthScope)
+
+Since 15 December 2026 EarthScope limits waveform downloads made **without an account** to
+**1 GB per day per IP address** — shared by everyone on the same network (campus, lab, VPN).
+Over the limit, downloads are refused (HTTP 429) until the top of the next hour or midnight
+UTC; GWV tells you when this happens.  Signed-in users get 1 TB per day, but GWV cannot sign
+in to EarthScope yet (ObsPy 1.5 has no EarthScope token support).  Station metadata, event
+searches and other data centers (e.g. EIDA) are not affected.  Details:
+https://groups.google.com/a/earthscope.org/g/data-announcements/c/hkhVVHAnefU

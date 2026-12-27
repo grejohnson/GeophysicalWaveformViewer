@@ -150,8 +150,107 @@ def analyze_window(z, n, e, sr, vs=VS_DEFAULT, vp=VP_DEFAULT, sub_len=None,
     return head
 
 
+# ── two-signal (P + Ps) subspace back-azimuth — PROTOTYPE ─────────────────────
+# On thick sediments (e.g. the Mississippi Embayment) the P arrives nearly
+# vertically (weak horizontal P) and is followed within ~0.2–1.5 s by a strong
+# P-to-S conversion at the sediment base (Ps), polarized horizontally along
+# the RADIAL.  A window holding both is a two-signal window (Wagner's
+# subspace view): the two leading eigenvectors of the 3C covariance span the
+# vertical–radial plane, so the weakest (noise-subspace) eigenvector is the
+# TRANSVERSE direction — its horizontal normal gives the radial axis (±180°).
+# The single-signal estimator's zero-lag Σ Z·R sign test breaks here: the
+# radial energy is mostly the DELAYED Ps.  The sign is taken from the P
+# onset alone — Σ Z·R over the first half period (up ↔ away), before Ps
+# arrives.  Ridgely 2026-12-26 (45 stations, true azimuths): axis within
+# 20° at 34, onset sign right at 32/39 vs 28/39 for the whole-window test;
+# a Ps-polarity sign was near chance (22/39) and a lag-search Ps
+# correlation is meaningless (≈ ±0.99 at some lag for any window), so the
+# Ps lag/correlation are reported for information only.
+PS_LAG_MIN = 0.12     # s — Ps searched from this lag after the onset …
+PS_LAG_MAX = 1.6      # s — … to this lag
+TWO_SIG_RATIO = 3.0   # λ2/λ3 above this = second signal present (plane defined)
+
+
+def two_signal_baz(z, n, e, sr, i_onset, band=None):
+    """P + Ps subspace back-azimuth of one window (Z up, N, E; oriented,
+    polarity-corrected, filtered).  *i_onset* = sample index of the P onset
+    within the window.  Returns dict or None:
+      baz, axis (radial axis azimuth, 0–180), n_sig (1|2), l23 (λ2/λ3),
+      planarity (1 − λ3/λ2), sign_src ('Ps'|'P'), c_ps, c_p (signed
+      normalized correlations), tau_ps (s), agree (bool), sigma (deg)."""
+    z = np.asarray(z, float) - np.mean(z)
+    n = np.asarray(n, float) - np.mean(n)
+    e = np.asarray(e, float) - np.mean(e)
+    npts = len(z)
+    if npts < 10 or not (0 <= i_onset < npts - 3):
+        return None
+    C = np.cov(np.vstack([z, n, e]))
+    w, V = np.linalg.eigh(C)                       # ascending
+    l1, l2, l3 = float(w[2]), float(w[1]), float(w[0])
+    if l1 <= 0 or l2 <= 0:
+        return None
+    l23 = l2 / max(l3, 1e-30 * l2)
+    two = l23 >= TWO_SIG_RATIO
+    v3 = V[:, 0]                                   # (z, n, e) — null direction
+    hn, he = float(v3[1]), float(v3[2])
+    if two and math.hypot(hn, he) > 0.2:
+        # radial axis ⟂ the horizontal part of the transverse normal
+        axis = math.degrees(math.atan2(hn, -he))   # (n, e) = (−he, hn)
+        axis_src = 'plane'
+    else:
+        # one signal: horizontal major axis (same as the 1-signal method)
+        hw, hV = np.linalg.eigh(np.cov(np.vstack([n, e])))
+        hv = hV[:, 1]
+        axis = math.degrees(math.atan2(hv[1], hv[0]))
+        axis_src = 'horizontal'
+    a = math.radians(axis)
+    r = n * math.cos(a) + e * math.sin(a)          # radial along +axis
+
+    fc = math.sqrt(band[0] * band[1]) if band and band[0] > 0 else 3.0
+    half = max(3, int(round(0.5 / fc * sr)))       # half period of the band
+    i1 = min(npts, i_onset + half)
+    wz, wr = z[i_onset:i1], r[i_onset:i1]
+    den = math.sqrt(max(float(np.dot(wz, wz)) * float(np.dot(wr, wr)), 1e-300))
+    c_p = float(np.dot(wz, wr)) / den              # P onset: up ↔ away
+    # Ps: correlate the onset wavelet on Z with R at lags PS_LAG_MIN..MAX
+    c_ps, tau_ps = 0.0, None
+    k0, k1 = int(round(PS_LAG_MIN * sr)), int(round(PS_LAG_MAX * sr))
+    nz = math.sqrt(max(float(np.dot(wz, wz)), 1e-300))
+    for k in range(k0, k1 + 1):
+        j0, j1 = i_onset + k, i1 + k
+        if j1 > npts:
+            break
+        seg = r[j0:j1]
+        c = float(np.dot(wz, seg)) / (nz * math.sqrt(max(float(np.dot(seg, seg)), 1e-300)))
+        if abs(c) > abs(c_ps):
+            c_ps, tau_ps = c, k / sr
+    sgn, src = (1.0 if c_p > 0 else -1.0), 'P onset'
+    away = axis if sgn > 0 else axis + 180.0
+    baz = (away + 180.0) % 360.0
+    # σ of the axis: Anderson-style, with λ3/λ2 (plane) or horizontal ratio
+    dur = npts / sr
+    n_eff = max(2.0, 2.0 * (band[1] - band[0]) * dur) if band and band[1] > band[0] \
+        else max(2.0, npts / 4.0)
+    q = (1.0 / l23) if axis_src == 'plane' else min(0.999, l3 / l2)
+    sigma = 90.0 if q >= 1.0 else math.degrees(math.sqrt(q / ((1.0 - q) ** 2 * n_eff)))
+    return {'baz': float(baz), 'axis': float(axis % 180.0), 'axis_src': axis_src,
+            'n_sig': 2 if two else 1, 'l23': float(l23),
+            'planarity': float(1.0 - l3 / l2), 'sign_src': src,
+            'c_ps': float(c_ps), 'c_p': float(c_p), 'tau_ps': tau_ps,
+            'agree': bool((c_ps > 0) == (c_p > 0)),
+            'sigma': float(min(90.0, max(SIGMA_FLOOR, sigma)))}
+
+
 # ── polarization "FK": beam power on the slowness plane ────────────────────────
-SMAX_DEFAULT = 0.25      # s/km — panel extent (P with ī ≤ 90° needs p ≤ sin45°/Vs)
+SMAX_DEFAULT = 0.25      # s/km — panel extent at VS_DEFAULT (P with ī ≤ 90° needs p ≤ sin45°/Vs)
+
+
+def panel_smax(vs=VS_DEFAULT):
+    """Slowness-panel extent for near-surface *vs*: always the same 0–90°
+    incidence span (disk edge at sin45°/Vs, as at the default), so maps look
+    alike at any Vs and only the slowness scale changes.  A fixed 0.25 s/km
+    at sediment Vs (~0.6) covered only ī ≲ 17° — uniform, unreadable panels."""
+    return SMAX_DEFAULT * VS_DEFAULT / max(float(vs), 1e-3)
 
 
 def p_motion(baz, p, vs=VS_DEFAULT):

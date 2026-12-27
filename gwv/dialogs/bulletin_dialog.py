@@ -9,6 +9,7 @@ and import selected events (origins + arrivals + magnitudes + associations)
 into the project database.
 """
 import threading
+import time as _time
 from datetime import datetime, timedelta, timezone
 
 from PySide6.QtWidgets import (
@@ -257,6 +258,33 @@ def _mustang_avail_pcts(events, status=None):
             v = sum(meas.get(d, {}).get(key, 0.0) for d in days) / len(days)
             totals[key] = totals.get(key, 0.0) + v
     return {k: v / n_ev for k, v in totals.items()}
+
+
+# Waveform requests the server refuses because it is busy or down (503,
+# 504, time-outs) are retried after these waits; EarthScope's 503 carries
+# "retry-after: 30", but ObsPy does not expose response headers, so the
+# first wait uses that value and later ones back off.  A chunk still
+# failing after the last retry marks the server DOWN: the remaining chunks
+# are not requested, the bulletin is kept and the user is told plainly.
+_RETRY_WAITS = (30.0, 60.0)
+
+
+def _server_unavailable(exc):
+    """Short reason if *exc* means the data center is busy / down (retry
+    later), else None (a real request error: bad channel, no data, …)."""
+    m = str(exc)
+    if "503" in m or "Service temporarily unavailable" in m or \
+            "too many requests" in m.lower():
+        return "503 Service Unavailable — too many requests"
+    if "504" in m or "Gateway Timeout" in m:
+        return "504 Gateway Timeout"
+    if "502" in m or "Bad Gateway" in m:
+        return "502 Bad Gateway"
+    if "timed out" in m.lower() or "Timed Out" in m:
+        return "request timed out"
+    if "Connection" in m and ("refused" in m or "reset" in m or "aborted" in m):
+        return "connection failed"
+    return None
 
 
 # Download window cap, each side of the origin: 1 day.  Spin boxes are
@@ -3002,25 +3030,61 @@ def bulletin_dialog():
             _CHUNK = 50
             st_all = _Stream()
             inv = None
+            server_down = [None]      # reason string once the server gave up
+            quota_hit = [False]       # HTTP 429: download limit reached
+            chunks_ok = [0]
+            n_chunks = 0
             try:
                 client = _Client("EARTHSCOPE", timeout=120)
                 n_chunks = (len(all_bulk) + _CHUNK - 1) // _CHUNK
                 for ci in range(n_chunks):
+                    if server_down[0]:
+                        break        # server is down — don't hammer it
                     part = all_bulk[ci * _CHUNK:(ci + 1) * _CHUNK]
-                    if _sigs:
+                    for attempt in range(len(_RETRY_WAITS) + 1):
+                        if _sigs:
+                            try:
+                                _sigs.status.emit(
+                                    f"Bulletin DL: chunk {ci+1}/{n_chunks} "
+                                    f"({len(part)} window(s), "
+                                    f"{len(selections)} event(s))"
+                                    + (f" — attempt {attempt + 1}"
+                                       if attempt else "") + "…")
+                            except Exception:
+                                pass
                         try:
-                            _sigs.status.emit(
-                                f"Bulletin DL: chunk {ci+1}/{n_chunks} "
-                                f"({len(part)} window(s), "
-                                f"{len(selections)} event(s))…")
-                        except Exception:
-                            pass
-                    try:
-                        st_all += client.get_waveforms_bulk(part) \
-                            or _Stream()
-                    except Exception as exc:
-                        print(f"  bulletin DL chunk {ci+1}/{n_chunks}: "
-                              f"{exc}")
+                            st_all += client.get_waveforms_bulk(part) \
+                                or _Stream()
+                            chunks_ok[0] += 1
+                            break
+                        except Exception as exc:
+                            print(f"  bulletin DL chunk {ci+1}/{n_chunks}: "
+                                  f"{exc}")
+                            from ..datasources.fdsn_client import is_download_limit
+                            if is_download_limit(exc):
+                                # quota: blocked until the hour / midnight
+                                # UTC — retrying only wastes time
+                                server_down[0] = "429 download limit reached"
+                                quota_hit[0] = True
+                                break
+                            why = _server_unavailable(exc)
+                            if why is None:
+                                break            # a real error — next chunk
+                            if attempt == len(_RETRY_WAITS):
+                                server_down[0] = why
+                                break
+                            wait = _RETRY_WAITS[attempt]
+                            print(f"  bulletin DL: {why} — retrying chunk "
+                                  f"{ci+1} in {wait:g} s")
+                            if _sigs:
+                                try:
+                                    _sigs.status.emit(
+                                        f"Bulletin DL: EarthScope busy ({why}) "
+                                        f"— retrying chunk {ci+1}/{n_chunks} "
+                                        f"in {wait:g} s…")
+                                except Exception:
+                                    pass
+                            _time.sleep(wait)
                 # ONE coordinate metadata query across all events —
                 # was one get_stations round trip per event.
                 if st_all:
@@ -3158,7 +3222,11 @@ def bulletin_dialog():
 
             if _sigs:
                 try:
-                    _sigs.psd_done.emit({"_bulletin_dl_results": results})
+                    _sigs.psd_done.emit({
+                        "_bulletin_dl_results": results,
+                        "_bulletin_dl_server": {
+                            "down": server_down[0], "chunks_ok": chunks_ok[0],
+                            "n_chunks": n_chunks, "quota": quota_hit[0]}})
                 except Exception:
                     pass
 
@@ -3173,6 +3241,8 @@ def bulletin_dialog():
         from obspy import Stream as _Stream, UTCDateTime as _UTC2
 
         results = payload["_bulletin_dl_results"]
+        _srv = payload.get("_bulletin_dl_server") or {}
+        _server_down = _srv.get("down")
         fetch_btn.setEnabled(True)
         import_btn.setEnabled(True)
         _busy(False)
@@ -3313,7 +3383,48 @@ def bulletin_dialog():
             all_streams += st
             n_accepted += 1
 
-        if _no_data:
+        if _server_down and _srv.get("quota"):
+            # HTTP 429 — the download limit, not an outage
+            from ..datasources.fdsn_client import DOWNLOAD_LIMIT_MSG
+            _ok, _n = _srv.get("chunks_ok", 0), _srv.get("n_chunks", 0)
+            msg = QMessageBox(dlg)
+            msg.setIcon(QMessageBox.Icon.Warning)
+            msg.setWindowTitle("Download Limit Reached")
+            msg.setStyleSheet(
+                f"background:{theme.get('BG_PANEL')}; "
+                f"color:{theme.get('FG_TEXT')};")
+            msg.setText(
+                f"{DOWNLOAD_LIMIT_MSG}\n\n"
+                f"{_ok} of {_n} download chunk(s) completed before the "
+                f"limit.  The bulletin was imported: origins, arrivals and "
+                f"magnitudes are kept.  Fetch the missing waveforms later "
+                f"with Analyze ▸ Location ▸ Fetch More Data for Event….")
+            msg.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+            msg.exec()
+        elif _server_down:
+            # The data center refused the requests (busy / maintenance) —
+            # say so plainly; the bulletin is KEPT either way.
+            _ok, _n = _srv.get("chunks_ok", 0), _srv.get("n_chunks", 0)
+            msg = QMessageBox(dlg)
+            msg.setIcon(QMessageBox.Icon.Warning)
+            msg.setWindowTitle("Waveform Server Unavailable")
+            msg.setStyleSheet(
+                f"background:{theme.get('BG_PANEL')}; "
+                f"color:{theme.get('FG_TEXT')};")
+            msg.setText(
+                f"EarthScope's waveform service is unavailable right now "
+                f"({_server_down}).  GWV retried and stopped after "
+                f"{_ok} of {_n} download chunk(s) succeeded.\n\n"
+                "The bulletin was imported: origins, arrivals and "
+                "magnitudes are kept"
+                + (f"; {len(_no_data)} event(s) have no waveforms yet"
+                   if _no_data else "") + ".\n\n"
+                "Try the waveform download again later, when the server "
+                "is back up — Analyze ▸ Location ▸ Fetch More Data for "
+                "Event… fetches the picked stations of the active origin.")
+            msg.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+            msg.exec()
+        elif _no_data:
             _shown = "\n".join(_no_data[:15])
             if len(_no_data) > 15:
                 _shown += f"\n… ({len(_no_data) - 15} more)"
@@ -3386,21 +3497,25 @@ def bulletin_dialog():
         if bar:
             bar.refresh()
 
+        # Events the analyst Skipped / Cancelled were removed in the loop;
+        # events with NO waveforms are kept (bulletin imported) — never
+        # delete them here (this used to wipe the whole bulletin whenever
+        # no traces arrived, e.g. during a server outage).
         if n_accepted > 0:
             stat_lbl.setText(
                 f"Imported {n_accepted} event(s), "
-                f"{len(all_streams)} traces loaded.")
+                f"{len(all_streams)} traces loaded."
+                + (f"  {len(_no_data)} event(s) without waveforms."
+                   if _no_data else ""))
+        elif _no_data:
+            stat_lbl.setText(
+                f"Bulletin imported for {len(_no_data)} event(s) — no "
+                f"waveforms"
+                + (" (download limit reached; try again after the reset)."
+                   if _srv.get("quota") else
+                   " (server unavailable; try again later)."
+                   if _server_down else "."))
         else:
-            # Nothing accepted — clean up all imported orids if no
-            # data was previously loaded (not appending to existing)
-            has_existing = bool(_st.state.get('unique_traces'))
-            if not has_existing:
-                from ..dialogs.metadata_dialog import _cascade_delete_by_orid
-                for _skip_orid in (r[0] for r in results):
-                    try:
-                        _cascade_delete_by_orid(_skip_orid)
-                    except Exception:
-                        pass
             stat_lbl.setText("No events imported.")
 
     # Connect availability + download results handlers

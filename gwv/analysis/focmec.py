@@ -54,7 +54,37 @@ SENSE_CHOICES = [
     ('f', 'f  SV forward, emergent'),
     ('b', 'b  SV backward, emergent'),
 ]
-_LABEL_SUFFIX = {'C': '↑', 'D': '↓', '+': '+', '-': '−'}
+# Pick-label marker.  P: ↑/↓ impulsive, +/− emergent.  S: + / − by what the
+# rotated trace does at the onset — R (SH on T) and F (SV on R) go up → +,
+# L and B go down → − (same grouping as the First Motion strip markers);
+# emergent S shares the sign.  Display only: the stored FOCMEC character
+# (and arrival.fm) still says L/R/F/B.
+_LABEL_SUFFIX = {'C': '↑', 'U': '↑', 'D': '↓', '+': '+', '-': '−',
+                 'R': '+', 'r': '+', '>': '+', 'F': '+', 'f': '+',
+                 'L': '−', 'l': '−', '<': '−', 'B': '−', 'b': '−'}
+
+
+_P_CODES = ('C', 'D', '+', '-')
+_S_CODES = ('L', 'R', 'l', 'r', 'F', 'B', 'f', 'b')
+
+
+def allowed_senses(phase, chan='', has_horizontals=True):
+    """First-motion codes that can be read for a pick (always includes ''):
+    P-type phase on a vertical (or channel-less bulletin) pick → C D + −;
+    S-type phase → SH (L R l r) + SV (F B f b), both read on the station's
+    rotated horizontals, so only when it has them; anything else
+    (infrasound, Rg, T, …) or a pressure channel → none only."""
+    ph = (phase or '').strip()
+    base = (chan or '').strip()[:3].upper()
+    if len(base) >= 2 and base[1] == 'D':            # pressure sensor
+        return ('',)
+    first = ph[:1]
+    if first in ('P', 'p'):
+        vertical = (not base or base in ('-',) or base[-1:] == 'Z')
+        return ('',) + _P_CODES if vertical else ('',)
+    if first in ('S', 's') or ph in ('Lg', 'Sg', 'Sn', 'Sb'):
+        return ('',) + _S_CODES if has_horizontals else ('',)
+    return ('',)
 
 
 def sense_to_fm(sense) -> str:
@@ -215,31 +245,38 @@ def grid_search(obs, step=5.0, include_emergent=True, weighted=False,
     rk = np.arange(-180.0, 180.0, step)
     S, D, R = np.meshgrid(st, dp, rk, indexing='ij')
     S, D, R = S.ravel(), D.ravel(), R.ravel()
-    A, N = _vectors(S, D, R)                                  # (M, 3)
 
     az  = np.array([r[1] for r in rows]); toa = np.array([r[2] for r in rows])
     pol = np.array([r[4] for r in rows], float)
     wav = np.array([r[3] for r in rows])
-    rv, tv, pv = _ray_vectors(az, toa)                        # (K, 3)
-    rA, rN = A @ rv.T, N @ rv.T                               # (M, K)
-    amp = 2.0 * rA * rN
-    for wave, q in (('SV', tv), ('SH', pv)):
-        k = wav == wave
-        if k.any():
-            amp[:, k] = rA[:, k] * (N @ q[k].T) + rN[:, k] * (A @ q[k].T)
-    test = amp * pol[None, :]
-    bad = test <= 0.0
+    wq  = np.array([r[5] for r in rows], float)[None, :]
+    rays = _ray_vectors(az, toa)                              # (K, 3) ×3
+
+    # The (grid × observation) matrices are built in blocks: at a 1° grid
+    # with ~70 polarities one full matrix is ~6 GB (several were held at
+    # once — an 8 GB laptop swapped for minutes).  Only per-grid scores are
+    # kept; the chosen point's error list is recomputed for that row alone.
+    M, K = len(S), len(rows)
+    blk = max(1000, int(_GRID_BLOCK_ELEMS // max(K, 1)))
+    score = np.empty(M)
+    bot = np.empty(M) if criterion == 'fpfit' else None
+    for i0 in range(0, M, blk):
+        i1 = min(M, i0 + blk)
+        sc, bt, _ = _misfit_block(S[i0:i1], D[i0:i1], R[i0:i1], rays, wav, pol,
+                                  wq, criterion, weighted, amp_weight)
+        score[i0:i1] = sc
+        if bot is not None:
+            bot[i0:i1] = bt
+
+    def _bad_row(j):
+        return _misfit_block(S[j:j + 1], D[j:j + 1], R[j:j + 1], rays, wav, pol,
+                             wq, criterion, weighted, amp_weight)[2][0]
+
     if criterion == 'fpfit':
-        wq = np.array([r[5] for r in rows], float)[None, :]
-        wt = wq * (np.sqrt(np.abs(amp)) if amp_weight else np.ones_like(amp))
-        bot = wt.sum(1)
-        score = np.where(bad, wt, 0.0).sum(1) / np.maximum(bot, 1e-12)
         best_score = score.min()
         ok = np.flatnonzero(score <= best_score + 1e-6)
         j = ok[int(np.argmax(bot[ok]))]
-        return _result(rows, S, D, R, bad, ok, j, best_score, step)
-    score = (np.where(bad, np.abs(test), 0.0).sum(1) if weighted
-             else bad.sum(1).astype(float))
+        return _result(rows, S, D, R, _bad_row(j), ok, j, best_score, step)
     best_score = score.min()
     ok = np.flatnonzero(score <= best_score + 1e-9)
 
@@ -253,20 +290,46 @@ def grid_search(obs, step=5.0, include_emergent=True, weighted=False,
     Pm, Tm = _mean_axis(Pax), _mean_axis(Tax)
     dev = np.maximum(_axis_angle(Pax, Pm), _axis_angle(Tax, Tm))
     j = ok[int(np.argmin(dev))]
-    return _result(rows, S, D, R, bad, ok, j, best_score, step)
+    return _result(rows, S, D, R, _bad_row(j), ok, j, best_score, step)
 
 
-def _result(rows, S, D, R, bad, ok, j, best_score, step):
-    """Package the chosen grid point *j* and its acceptable set *ok*."""
+_GRID_BLOCK_ELEMS = 4_000_000   # grid points × observations per block (~32 MB/array)
+
+
+def _misfit_block(S, D, R, rays, wav, pol, wq, criterion, weighted, amp_weight):
+    """Misfit for a block of grid points → (score (B,), bot (B,) or None,
+    bad (B, K) bool).  Same arithmetic as the former one-shot grid."""
+    rv, tv, pv = rays
+    A, N = _vectors(S, D, R)                                  # (B, 3)
+    rA, rN = A @ rv.T, N @ rv.T                               # (B, K)
+    amp = 2.0 * rA * rN
+    for wave, q in (('SV', tv), ('SH', pv)):
+        k = wav == wave
+        if k.any():
+            amp[:, k] = rA[:, k] * (N @ q[k].T) + rN[:, k] * (A @ q[k].T)
+    test = amp * pol[None, :]
+    bad = test <= 0.0
+    if criterion == 'fpfit':
+        wt = wq * (np.sqrt(np.abs(amp)) if amp_weight else np.ones_like(amp))
+        bot = wt.sum(1)
+        return np.where(bad, wt, 0.0).sum(1) / np.maximum(bot, 1e-12), bot, bad
+    score = (np.where(bad, np.abs(test), 0.0).sum(1) if weighted
+             else bad.sum(1).astype(float))
+    return score, None, bad
+
+
+def _result(rows, S, D, R, bad_j, ok, j, best_score, step):
+    """Package the chosen grid point *j* (bad_j = its per-observation error
+    flags) and its acceptable set *ok*."""
     Pax, Tax = pt_axes(S[ok], D[ok], R[ok])
     Pj, Tj = pt_axes(S[j], D[j], R[j])
     dev = np.maximum(_axis_angle(Pax, Pj), _axis_angle(Tax, Tj))
     bs, bd, br = float(S[j]), float(D[j]), float(R[j])
-    errs = [rows[k][0] + f" ({rows[k][3]})" for k in np.flatnonzero(bad[j])]
+    errs = [rows[k][0] + f" ({rows[k][3]})" for k in np.flatnonzero(bad_j)]
     return {
         'strike': bs, 'dip': bd, 'rake': br,
         'plane2': auxiliary_plane(bs, bd, br),
-        'n_obs': len(rows), 'n_errors': int(bad[j].sum()),
+        'n_obs': len(rows), 'n_errors': int(bad_j.sum()),
         'score': float(best_score), 'error_stations': errs,
         'n_acceptable': int(len(ok)),
         'max_axis_dev': float(dev.max()),

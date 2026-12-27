@@ -21,10 +21,10 @@ import numpy as np
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox, QPushButton,
-    QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSplitter, QTableWidget, QTableWidgetItem, QToolTip, QVBoxLayout, QWidget,
 )
 from PySide6.QtGui import QFont, QPixmap, QColor, QPainter, QPen, QPolygonF
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, QEvent
 
 from obspy import UTCDateTime
 
@@ -41,7 +41,19 @@ _COLS = ["Use", "Station", "Chan", "Phase", "Dist (km)", "Az (°)",
          "Takeoff (°)", "SNR", "First motion", "Source", "Predicted", "Trace (±1 s, raw)"]
 (_C_USE, _C_STA, _C_CHAN, _C_PH, _C_DIST, _C_AZ, _C_TOA, _C_SNR, _C_FM, _C_SRC,
  _C_PRED, _C_TRACE) = range(12)
-_TRACE_PRE = _TRACE_POST = 1.0     # seconds shown either side of the pick
+_TRACE_PRE = _TRACE_POST = 1.0     # seconds shown either side of the pick (Home)
+_TRACE_KEEP = 5.0                  # seconds kept either side, for Horiz −
+_ZOOM_STEP = 1.5                   # Amp ± / Horiz ± factor per click
+_HALF_MIN, _HALF_MAX = 0.1, _TRACE_KEEP
+_GAIN_MIN, _GAIN_MAX = 1.0 / 16, 64.0
+# Strip marker follows the polarity SELECTED in the First motion box, by
+# what the trace does at the onset: up = C/U/+ (P), R/r (SH on T), F/f (SV
+# on R); down = D/− , L/l, B/b.  Emergent shares its impulsive colour.
+# Up uses the beachball's compression colour so strip and plot agree.
+_SENSE_UP   = set('CU+R>rFf')
+_SENSE_DOWN = set('D-L<lBb')
+_DOWN_COLOR = "#58a6ff"
+_UNUSED_COLOR = "#ff00ff"          # row unchecked (not used in the solution)
 # Onset re-finding on the raw trace: automatic picks are often late (AIC on
 # band-passed data lands on the first peak/trough, or later for emergent
 # onsets — Cooter 2026-04-23: median 80 ms late), so the polarity is read at
@@ -51,6 +63,10 @@ _TRACE_PRE = _TRACE_POST = 1.0     # seconds shown either side of the pick
 NOISE_WIN    = (-1.5, -0.5)
 ONSET_SEARCH = (-0.5, 0.3)
 ONSET_K      = 4.0
+# Picks with no stored arrival.snr (bulletin / analyst picks) are gated on an
+# SNR measured here on the same raw trace: rms over FM_SNR_SIG s from the
+# re-found onset (the pick if none) / noise σ in NOISE_WIN.
+FM_SNR_SIG   = 1.0
 _ROW_H = 54
 
 
@@ -73,7 +89,7 @@ def _onset_core(x, t0, sr, t_pick):
     if len(pre) < 10:
         return None
     base, noise = pre.mean(), pre.std() or 1.0
-    a, b = max(0, i0 - int(_TRACE_PRE * sr)), min(len(x), i0 + int(_TRACE_POST * sr) + 1)
+    a, b = max(0, i0 - int(_TRACE_KEEP * sr)), min(len(x), i0 + int(_TRACE_KEEP * sr) + 1)
     y = x[a:b] - base
     t = (np.arange(a, b) - i0) / sr
     j0 = max(0, i0 + int(ONSET_SEARCH[0] * sr))
@@ -83,7 +99,11 @@ def _onset_core(x, t0, sr, t_pick):
     if len(big):
         t_first = (j0 + big[0] - i0) / sr
         sign = 1 if win[big[0]] > 0 else -1
-    return dict(t=t, y=y, noise=noise, t_first=t_first, sign=sign)
+    k0 = max(0, i0 + int(round((t_first or 0.0) * sr)))
+    sig = x[k0: k0 + max(1, int(FM_SNR_SIG * sr))] - base
+    snr = (float(np.sqrt(np.mean(sig ** 2))) / noise
+           if len(sig) >= 3 and pre.std() > 0 else None)
+    return dict(t=t, y=y, noise=noise, t_first=t_first, sign=sign, snr=snr)
 
 
 def _inv_channel(tr, epoch):
@@ -295,14 +315,62 @@ def _row_window(r):
 
 class _TraceStrip(QWidget):
     """Static picture of the raw trace around one pick: shaded ±ONSET_K·σ
-    noise band, pick line, and the re-found onset that decided the polarity.
-    Yellow border when the observed polarity disagrees with the solution."""
+    noise band and pick line.  The TRACE itself is coloured by the polarity
+    selected in the First motion box (live): up/compression, down/
+    dilatation, magenta = row unchecked, normal = none chosen.  Yellow
+    border when the observed polarity disagrees with the solution.
+    Hover → tooltip explaining the colours."""
 
-    def __init__(self, row):
+    def __init__(self, row, view=None):
         super().__init__()
         self.row = row
+        # shared by every strip in the dialog: Amp ± (gain) / Horiz ± (half)
+        self.view = view if view is not None else {'gain': 1.0, 'half': _TRACE_PRE}
         self.setMinimumHeight(_ROW_H - 6)
         self.setMinimumWidth(160)
+        self.on_click = None       # set by the table: click → select this row
+
+    def mousePressEvent(self, ev):
+        if self.on_click is not None:
+            self.on_click(ev)
+            ev.accept()            # handled — don't let the table re-process it
+            return
+        super().mousePressEvent(ev)
+
+    def _trace_color(self, fg):
+        """(QColor, kind) for the trace line from the SELECTED polarity."""
+        r = self.row
+        c0 = (r.get('sense') or '')[:1]
+        if not r.get('use', True):
+            return QColor(_UNUSED_COLOR), 'unused'
+        if c0 in _SENSE_UP:
+            return QColor(theme.get("FOCAL_COMPRESSION")), 'up'
+        if c0 in _SENSE_DOWN:
+            return QColor(_DOWN_COLOR), 'down'
+        return fg, 'none'
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.ToolTip:
+            r = self.row
+            _c, kind = self._trace_color(QColor(theme.get("FG_TEXT")))
+            now = {'up': "red — UP: compression (C/+), SH right (R), SV forward (F)",
+                   'down': "blue — DOWN: dilatation (D/−), SH left (L), SV back (B)",
+                   'unused': "magenta — row unchecked (not used in the solution)",
+                   'none': "normal colour — no first motion chosen"}[kind]
+            QToolTip.showText(
+                ev.globalPos(),
+                f"{r.get('sta', '')} {r.get('phase', '')}: trace is {now}.\n\n"
+                "Trace colour follows the First motion box and the Use tick:\n"
+                "  red      up — compression (C, +), SH right (R), SV forward (F)\n"
+                "  blue     down — dilatation (D, −), SH left (L), SV back (B)\n"
+                "  magenta  row unchecked — not used\n"
+                "  normal   no first motion chosen\n"
+                "Emergent picks share their impulsive colour.\n"
+                "Orange line = pick time; grey band = ±4× pre-pick noise.\n"
+                "Yellow border = disagrees with the computed solution.",
+                self)
+            return True
+        return super().event(ev)
 
     def paintEvent(self, _ev):
         r, w = self.row, self.row.get('_win')
@@ -317,27 +385,29 @@ class _TraceStrip(QWidget):
                        r.get('_why') or "no trace (not loaded, or polarity from a file)")
             p.end()
             return
-        span = _TRACE_PRE + _TRACE_POST
-        amp = max(float(np.abs(w['y']).max()), 4.0 * w['noise'], 1e-12)
-        def X(t): return (t + _TRACE_PRE) / span * (W - 1)
+        half = float(self.view.get('half', _TRACE_PRE))
+        gain = float(self.view.get('gain', 1.0))
+        vis = np.abs(w['t']) <= half
+        if vis.sum() < 2:
+            vis = np.ones(len(w['t']), bool)
+        tv, yv = w['t'][vis], w['y'][vis]
+        # autoscale on what is visible (the kept ±5 s may hold big S waves),
+        # then Amp ± gain; the painter clips anything beyond the strip
+        amp = max(float(np.abs(yv).max()), 4.0 * w['noise'], 1e-12) / gain
+        def X(t): return (t + half) / (2.0 * half) * (W - 1)
         def Y(v): return H / 2.0 - v / amp * (H / 2.0 - 3)
         band = QColor(theme.get("FG_DIM")); band.setAlpha(55)
         p.fillRect(QRectF(0, Y(ONSET_K * w['noise']), W,
                           Y(-ONSET_K * w['noise']) - Y(ONSET_K * w['noise'])), band)
         p.setPen(QPen(QColor(theme.get("FG_DIM")), 1, Qt.PenStyle.DotLine))
         p.drawLine(QPointF(0, H / 2.0), QPointF(W, H / 2.0))
-        step = max(1, len(w['t']) // (2 * W))
-        p.setPen(QPen(fg, 1))
+        step = max(1, len(tv) // (2 * W))
+        col, _kind = self._trace_color(fg)
+        p.setPen(QPen(col, 1.0 if _kind == 'none' else 1.4))
         p.drawPolyline(QPolygonF([QPointF(X(t), Y(v)) for t, v in
-                                  zip(w['t'][::step], w['y'][::step])]))
+                                  zip(tv[::step], yv[::step])]))
         p.setPen(QPen(QColor("#f0883e"), 1.5))
         p.drawLine(QPointF(X(0.0), 0), QPointF(X(0.0), H))
-        if w['t_first'] is not None:
-            k = int(np.argmin(np.abs(w['t'] - w['t_first'])))
-            # red = trace goes up at the onset (C, R, F), blue = down (D, L, B)
-            col = QColor(theme.get("FOCAL_COMPRESSION") if (w.get('sign') or 0) > 0 else "#58a6ff")
-            p.setPen(QPen(col, 2)); p.setBrush(col)
-            p.drawEllipse(QPointF(X(w['t'][k]), Y(w['y'][k])), 3.5, 3.5)
         p.setPen(fg)
         p.drawText(QRectF(4, 1, W - 8, 16), Qt.AlignmentFlag.AlignLeft,
                    f"{r['sense'] or '—'}  {r['src'] or ''}"
@@ -360,8 +430,14 @@ def _project_mechanisms():
         return list(_st.state.get("focal_mechanisms") or [])
 
 
-def _render_gwv_ball(res, rows, size=520, dpi=100):
-    """Lower-hemisphere beachball with the observed polarities (PNG bytes)."""
+_SEL_HALO = "#ffbf00"     # golden-yellow ring = station selected in the table
+
+
+def _render_gwv_ball(res, rows, size=520, dpi=100, selected=()):
+    """Lower-hemisphere beachball with the observed polarities (PNG bytes).
+    Rows in *selected* (the table selection) get a large golden-yellow ring —
+    bigger than, and distinct from, the thin yellow 'disagrees' outline."""
+    sel_ids = {id(r) for r in selected}
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -385,6 +461,8 @@ def _render_gwv_ball(res, rows, size=520, dpi=100):
         wave, pol, emergent = fm.parse_sense(r['sense'])
         bad = r.get('pred') and fm.parse_sense(r['pred'])[1] != pol
         edge = '#ffd33d' if bad else 'black'
+        if id(r) in sel_ids:
+            ax.plot(x, y, 'o', ms=22, mfc='none', mec=_SEL_HALO, mew=3.5, zorder=4)
         if wave == 'P':
             ax.plot(x, y, 'o', ms=6 if emergent else 9,
                     mfc='black' if pol > 0 else 'white', mec=edge, mew=2 if bad else 1, zorder=5)
@@ -454,7 +532,12 @@ def first_motion_dialog():
                         + (f"  ·  {_reg}" if _reg else ""), o['orid'])
     if _st.state.get("orid") is not None:
         orid_cb.setCurrentIndex(max(0, orid_cb.findData(_st.state["orid"])))
-    model_cb = QComboBox(); model_cb.setStyleSheet(_combo_ss); model_cb.setFont(font)
+    from ..widgets.model_combo import VelocityModelCombo
+    # shared model list (also Locate / Predictions); CRUST1/LITHO1 auto
+    # choices only here.  origin_fn resolves _origin() lazily (defined below).
+    model_cb = VelocityModelCombo(include_auto=True, state_key="_fm_last_model",
+                                  origin_fn=lambda: _origin())
+    model_cb.setStyleSheet(_combo_ss); model_cb.setFont(font)
     model_cb.setToolTip("Velocity model for azimuths and takeoff angles. A local crustal "
                         "model matters: with the network's own model, mechanisms match "
                         "published solutions far better than with a global model.")
@@ -500,6 +583,7 @@ def first_motion_dialog():
     # ── Table ─────────────────────────────────────────────────────────────
     tbl = QTableWidget(0, len(_COLS)); tbl.setHorizontalHeaderLabels(_COLS)
     tbl.setFont(font); tbl.verticalHeader().setVisible(False)
+    tbl.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
     tbl.verticalHeader().setDefaultSectionSize(_ROW_H)
     hh = tbl.horizontalHeader()
     hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -523,7 +607,47 @@ def first_motion_dialog():
     accept_btn.setEnabled(False)
     brow.addWidget(compute_btn); brow.addWidget(imp_btn); brow.addWidget(exp_btn)
     brow.addWidget(ref_btn)
-    brow.addStretch(1); brow.addWidget(accept_btn); brow.addWidget(close_btn)
+    # Trace-strip view (all strips together; no mouse zoom/drag by design)
+    _view = {'gain': 1.0, 'half': _TRACE_PRE}
+    view_btns = []
+    for txt, tip in (("Amp +", "Increase the amplitude of every trace strip"),
+                     ("Amp \u2212", "Decrease the amplitude of every trace strip"),
+                     ("Horiz +", "Zoom in around the pick (shorter time span)"),
+                     ("Horiz \u2212", f"Zoom out around the pick (up to \u00b1{_TRACE_KEEP:g} s)"),
+                     ("Home", f"Restore the default view (\u00b1{_TRACE_PRE:g} s, autoscaled)")):
+        vb = QPushButton(txt); vb.setFont(font); vb.setToolTip(tip)
+        vb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        view_btns.append(vb)
+    amp_up, amp_dn, hz_in, hz_out, home_btn = view_btns
+
+    def _view_changed():
+        v = _view
+        hdr = tbl.horizontalHeaderItem(_C_TRACE)
+        if hdr is not None:
+            hdr.setText(f"Trace (\u00b1{v['half']:.3g} s, raw"
+                        + (f", \u00d7{v['gain']:.3g}" if abs(v['gain'] - 1.0) > 1e-9 else "")
+                        + ")")
+        for i in range(tbl.rowCount()):
+            w_ = tbl.cellWidget(i, _C_TRACE)
+            if w_ is not None:
+                w_.update()
+
+    def _zoom(key, f, lo, hi):
+        _view[key] = float(np.clip(_view[key] * f, lo, hi))
+        _view_changed()
+
+    amp_up.clicked.connect(lambda: _zoom('gain', _ZOOM_STEP, _GAIN_MIN, _GAIN_MAX))
+    amp_dn.clicked.connect(lambda: _zoom('gain', 1 / _ZOOM_STEP, _GAIN_MIN, _GAIN_MAX))
+    hz_in.clicked.connect(lambda: _zoom('half', 1 / _ZOOM_STEP, _HALF_MIN, _HALF_MAX))
+    hz_out.clicked.connect(lambda: _zoom('half', _ZOOM_STEP, _HALF_MIN, _HALF_MAX))
+    home_btn.clicked.connect(lambda: (_view.update(gain=1.0, half=_TRACE_PRE),
+                                      _view_changed()))
+
+    brow.addStretch(1)
+    for vb in view_btns:
+        brow.addWidget(vb)
+    brow.addSpacing(12)
+    brow.addWidget(accept_btn); brow.addWidget(close_btn)
     top_l.addLayout(brow)
 
     # ── Result: the beachball, below a draggable divider ─────────────────
@@ -593,33 +717,11 @@ def first_motion_dialog():
     # ── Velocity models ──────────────────────────────────────────────────
     def _model():
         """Current velocity-model choice (item data = model name)."""
-        return model_cb.currentData() or model_cb.currentText()
+        return model_cb.model()
 
     def _fill_models(select=None):
-        from ..analysis.feregion import fe_region, pretty
-        try:
-            o = _origin()
-            grn, gname = fe_region(o['lat'], o['lon'])
-        except Exception:
-            grn, gname = -1, ""
-        model_cb.blockSignals(True)
-        model_cb.clear()
-        for a in vm.AUTO_CHOICES:
-            model_cb.addItem(a, a)
-        model_cb.insertSeparator(model_cb.count())
-        names = vm.list_models()
-        tagged = [m for m in names if grn > 0 and grn in vm.model_regions(m)]
-        for m in tagged:
-            model_cb.addItem(f"{m}   ★ {pretty(gname)}", m)
-        for m in names:
-            if m not in tagged:
-                model_cb.addItem(m, m)
-        model_cb.insertSeparator(model_cb.count())
-        model_cb.addItem(_LOAD_MODEL, _LOAD_MODEL)
-        want = select or _st.state.get("_fm_last_model") or "iasp91"
-        i = model_cb.findData(want)
-        model_cb.setCurrentIndex(i if i >= 0 else model_cb.findData("iasp91"))
-        model_cb.blockSignals(False)
+        # list + ★ region tagging + Load entry live in the shared widget
+        model_cb.refresh(select=select)
         model_cb.setToolTip(
             "Velocity model for azimuths and takeoff angles.\n"
             "CRUST1.0 / LITHO1.0 'at origin' build a 1-D model from the global model\n"
@@ -627,10 +729,8 @@ def first_motion_dialog():
             "for crustal phases (Pg, Sg/Lg) and LITHO1.0 for Pn/Sn.\n"
             "★ = a model you tagged for this origin's Flinn-Engdahl region.")
 
-    def _model_changed(_i=None):
-        if _model() == _LOAD_MODEL:
-            name = velocity_model_import_dialog(dlg, _origin())
-            _fill_models(select=name)
+    def _model_changed(_name=None):
+        # "Load model file…" is handled inside the widget (import → select)
         _st.state["_fm_last_model"] = _model()
         _recompute_geometry()
 
@@ -781,6 +881,11 @@ def first_motion_dialog():
         S['vis'] = vis
         tbl.setRowCount(len(vis))
         for i, r in enumerate(vis):
+            if '_win' not in r:
+                r['_win'] = _row_window(r)
+                if r['_win'] and r['chan'] in ('', '-') and r['_win']['chan'][-1:] == 'Z':
+                    r['chan'] = r['_win']['chan']        # bulletin pick → channel used
+            snr_m = (r['_win'] or {}).get('snr')
             ck = QCheckBox(); ck.setChecked(r['use'])
             ck.toggled.connect(lambda v, r=r: r.__setitem__('use', v))
             tbl.setCellWidget(i, _C_USE, ck)
@@ -788,7 +893,8 @@ def first_motion_dialog():
                     _C_DIST: f"{r['dist']:.1f}" if r['dist'] is not None else "—",
                     _C_AZ: f"{r['az']:.1f}" if r['az'] is not None else "—",
                     _C_TOA: f"{r['toa']:.1f}" if r['toa'] is not None else "no ray",
-                    _C_SNR: f"{r['snr']:.1f}" if r['snr'] else "—",
+                    _C_SNR: (f"{r['snr']:.1f}" if r['snr'] else
+                             f"~{snr_m:.1f}" if snr_m is not None else "—"),
                     _C_SRC: r['src'] or "—", _C_PRED: r['pred'] or ""}
             for c, v in vals.items():
                 it = QTableWidgetItem(str(v))
@@ -797,18 +903,36 @@ def first_motion_dialog():
                         fm.parse_sense(r['pred'])[1] != fm.parse_sense(r['sense'])[1]:
                     it.setForeground(QColor("#ffd33d"))
                     it.setToolTip("Disagrees with the observed first motion")
+                if c == _C_SNR:
+                    it.setToolTip(
+                        "Stored arrival.snr (AutoPick: signal / pre-onset noise rms,\n"
+                        "band-passed)." if r['snr'] else
+                        f"~ = measured here on the raw trace (no arrival.snr stored):\n"
+                        f"rms over {FM_SNR_SIG:g} s from the onset / noise σ "
+                        f"{NOISE_WIN[0]:g} to {NOISE_WIN[1]:g} s.\n"
+                        "Used by Auto polarity's SNR gate; not written to the database.")
                 tbl.setItem(i, c, it)
             cb = QComboBox(); cb.setStyleSheet(_combo_ss); cb.setFont(font)
-            for code, text in fm.SENSE_CHOICES:
-                cb.addItem(text, code)
-            cb.setCurrentIndex(max(0, cb.findData(r['sense'] or '')))
+            # only what is readable for this pick: P senses on a vertical,
+            # SH/SV when the station has horizontals (stored values kept)
+            from ..picks import fill_fm_combo, station_has_horizontals
+            fill_fm_combo(cb, r['sense'] or '', r['phase'], r['chan'],
+                          station_has_horizontals(r['sta'], r['time']))
             if '_win' not in r:
                 r['_win'] = _row_window(r)
                 if r['_win'] and r['chan'] in ('', '-') and r['_win']['chan'][-1:] == 'Z':
                     r['chan'] = r['_win']['chan']        # bulletin pick → channel used
                     tbl.setItem(i, _C_CHAN, QTableWidgetItem(r['chan']))
-            strip = _TraceStrip(r)
+            strip = _TraceStrip(r, _view)
+            strip.on_click = (lambda ev, row=i: tbl.selectRow(row)
+                              if not (ev.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                                        | Qt.KeyboardModifier.MetaModifier))
+                              else tbl.selectionModel().select(
+                                  tbl.model().index(row, 0),
+                                  tbl.selectionModel().SelectionFlag.Toggle
+                                  | tbl.selectionModel().SelectionFlag.Rows))
             tbl.setCellWidget(i, _C_TRACE, strip)
+            ck.toggled.connect(lambda _v, strip=strip: strip.update())   # magenta ⇄ colour
 
             def _set(_i, r=r, cb=cb, row=i, strip=strip):
                 r['sense'] = cb.currentData() or ''
@@ -845,12 +969,15 @@ def first_motion_dialog():
             from ..picks import _is_z
             if not is_s and not _is_z(r['chan']):   # packed BHZ00 counts
                 continue
-            if r['snr'] is None or r['snr'] < thr:
-                n_low += 1
-                continue
             if '_win' not in r:
                 r['_win'] = _row_window(r)
             w = r['_win']
+            # stored arrival.snr first; else the SNR measured on this trace
+            snr = r['snr'] if r['snr'] is not None else (w or {}).get('snr')
+            if (snr is None and w is not None) or (snr is not None and snr < thr):
+                n_low += 1
+                continue
+            # no trace and nothing stored → falls through as unreadable
             s = w.get('sense') if w else None
             moved = r.pop('_moved', False)
             if not s:
@@ -878,7 +1005,7 @@ def first_motion_dialog():
             f"Auto polarity: {n_set} new, {n_changed} changed, {n_same} unchanged"
             + (f" ({n_moved} pick(s) had moved)" if n_moved else "")
             + (f"; {n_cleared} cleared — moved pick with no readable onset" if n_cleared else "")
-            + f"; {n_low} skipped (SNR below {thr:g} or none stored); {n_none} unreadable, "
+            + f"; {n_low} skipped (SNR below {thr:g}, stored or measured); {n_none} unreadable, "
             "trace not loaded, or horizontals not rotatable. Analyst polarities were not "
             "touched. Review the 'auto' rows before Accept.")
 
@@ -917,9 +1044,30 @@ def first_motion_dialog():
                         f"{res['max_axis_dev']:.0f}° (P/T axes).")
         status.setText(S['summary'])
 
+    def _selected_rows():
+        vis = S.get('vis', [])
+        return [vis[ix.row()] for ix in tbl.selectionModel().selectedRows()
+                if ix.row() < len(vis)]
+
+    def _redraw_ball():
+        """Re-render the sphere only (table selection changed)."""
+        res = S.get('res')
+        if res is None:
+            return
+        pm = QPixmap(); pm.loadFromData(_render_gwv_ball(res, S['rows'], size=520,
+                                                         selected=_selected_rows()))
+        S['ball_pm'] = pm
+        _fit_ball()
+
+    from PySide6.QtCore import QTimer
+    _sel_timer = QTimer(dlg); _sel_timer.setSingleShot(True); _sel_timer.setInterval(60)
+    _sel_timer.timeout.connect(_redraw_ball)
+    tbl.itemSelectionChanged.connect(_sel_timer.start)
+
     def _show_results():
         res = S['res']
-        pm = QPixmap(); pm.loadFromData(_render_gwv_ball(res, S['rows'], size=520))
+        pm = QPixmap(); pm.loadFromData(_render_gwv_ball(res, S['rows'], size=520,
+                                                         selected=_selected_rows()))
         S['ball_pm'] = pm
         _fit_ball()
         p2 = res['plane2']
@@ -1188,7 +1336,7 @@ def first_motion_dialog():
     orid_cb.currentIndexChanged.connect(lambda _i: (_fill_models(select=_model()), _load_rows(),
                                                     _clear_result(), _fill_solutions('latest')))
     sol_cb.currentIndexChanged.connect(_solution_changed)
-    model_cb.currentIndexChanged.connect(_model_changed)
+    model_cb.modelChanged.connect(_model_changed)
     auto_btn.clicked.connect(_auto)
     compute_btn.clicked.connect(_compute)
     accept_btn.clicked.connect(_accept)

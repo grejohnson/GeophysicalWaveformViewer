@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 from PySide6.QtGui import QFont
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 
 from obspy import UTCDateTime
 
@@ -215,7 +215,13 @@ def location_dialog():
 
 
     meth_l.addWidget(_lbl("Model:"))
-    model_combo = QComboBox()
+    from ..widgets.model_combo import VelocityModelCombo
+    # Shared model list (built-ins + saved local models such as PANDA, ★ for
+    # the scope origin's region); this dialog remembers its own choice.
+    # _scope is defined further down — resolved lazily on each refresh.
+    model_combo = VelocityModelCombo(
+        state_key="_loc_last_model",
+        origin_fn=lambda: {'lat': _scope.get('lat'), 'lon': _scope.get('lon')})
     model_combo.setFont(mono)
     model_combo.setStyleSheet(
         f"QComboBox {{ background:{theme.get('BG_INPUT')}; "
@@ -224,10 +230,10 @@ def location_dialog():
         f"QComboBox QAbstractItemView {{ background:{theme.get('BG_INPUT')}; "
         f"color:{theme.fg_for(theme.get('BG_INPUT'))}; "
         f"selection-background-color:{theme.get('ACCENT')}; }}")
-    model_combo.addItems(["iasp91", "ak135", "prem"])
     model_combo.setToolTip(
         "1-D velocity model used for travel times and partial derivatives\n"
-        "(TauP).  Infrasound phases use a constant celerity instead.")
+        "(TauP): built-ins plus your saved local models (First Motion /\n"
+        "Load model file…).  Infrasound phases use a constant celerity.")
     meth_l.addWidget(model_combo)
     meth_l.addStretch()
     outer.addWidget(meth_w)
@@ -422,12 +428,24 @@ def location_dialog():
 
     _coords = _station_coords()
 
-    # Populate from DB
+    # Populate from DB.  The lists/dict/set are mutated in place (never
+    # rebound) so every closure below sees a live refresh — see
+    # _refresh_from_db (AutoPick / metadata edits while the dialog is open).
     _pick_rows = []  # parallel list of pick dicts
     _row_dist = []   # parallel list of delta (deg) or None
     _no_coord_stas = set()   # stations with no coordinates — unusable
     from .metadata_dialog import _NumSortItem
-    if _db() is not None:
+
+    def _fill_table():
+        tbl.setSortingEnabled(False)
+        tbl.setRowCount(0)
+        _pick_rows.clear()
+        _row_dist.clear()
+        _no_coord_stas.clear()
+        _coords.clear()
+        _coords.update(_station_coords())
+        if _db() is None:
+            return
         picks = _db().get_all_picks()
         # Arrivals whose station has no coordinates anywhere (traces or
         # site table) can never contribute to a solution — omit them and
@@ -505,6 +523,8 @@ def location_dialog():
         # Header-click sorting (Station/Phase/Dist/Time/…). Enable AFTER
         # populate so setItem calls above don't reorder mid-fill.
         tbl.setSortingEnabled(True)
+
+    _fill_table()
 
     def _pidx(i):
         """Pick-list index for visual row i (sort-proof)."""
@@ -939,7 +959,7 @@ def location_dialog():
         options = {
             'fix_depth': fix_depth_cb.isChecked(),
             'depth_km': float(initial.get('depth', 0.0)),
-            'model': model_combo.currentText(),
+            'model': model_combo.model(),
             'use_azimuth': any(float(cp.get('azimuth', -1.0)) >= 0
                                for cp in checked_picks),
             'norm': norm_combo.currentText(),
@@ -1390,6 +1410,8 @@ def location_dialog():
             update_cb.setChecked(False)
         _apply_filter()
 
+    _known_orids = [set()]   # orids in the combo — live refresh spots new ones
+
     def _rebuild_combo(select_orid=None):
         """(Re)populate the ORID combo without firing _set_scope."""
         orid_combo.blockSignals(True)
@@ -1414,6 +1436,8 @@ def location_dialog():
                 print(f"  location dialog: origin list failed: {e}")
         orid_combo.setCurrentIndex(sel_idx)
         orid_combo.blockSignals(False)
+        _known_orids[0] = {orid_combo.itemData(i)
+                           for i in range(orid_combo.count())} - {None}
 
     orid_combo.currentIndexChanged.connect(
         lambda idx: _set_scope(orid_combo.itemData(idx)))
@@ -1422,6 +1446,101 @@ def location_dialog():
     _init_orid = _st.state.get("orid")
     _rebuild_combo(select_orid=_init_orid)
     _set_scope(orid_combo.currentData())
+
+    # ── Live refresh: picks/origins changed elsewhere (AutoPick, picking in
+    # the viewer, metadata edits) while this dialog is open ────────────────
+    def _refresh_from_db():
+        try:
+            prev_orid = _scope.get('orid')
+            # Snapshot the analyst's in-progress check states + residuals by
+            # arid so a refresh never clobbers edits on existing rows.
+            snap = {}
+            for i in range(tbl.rowCount()):
+                _a = _pick_rows[_pidx(i)].get('arid')
+                if _a is None:
+                    continue
+                az_it = tbl.item(i, _AZ_COL)
+                snap[int(_a)] = (
+                    tbl.item(i, 0).checkState(),
+                    az_it.checkState() if az_it is not None else None,
+                    tbl.item(i, 7).text())
+            sta_sel = sta_filter.currentText()
+            pha_sel = pha_filter.currentText()
+
+            # Follow the viewer's active origin when it is NEW (e.g. AutoPick
+            # just created it); otherwise keep the analyst's selection.
+            now = set()
+            if _db() is not None:
+                try:
+                    now = {int(o['orid']) for o in _db().get_origins()}
+                except Exception as e:
+                    print(f"  location dialog: refresh origin list: {e}")
+            act = _st.state.get("orid")
+            new_orids = now - _known_orids[0]
+            if act is not None and int(act) in new_orids:
+                target = int(act)
+            elif prev_orid is not None and int(prev_orid) in now:
+                target = prev_orid
+            else:
+                target = act if (act is not None and int(act) in now) else None
+
+            tbl.blockSignals(True)
+            try:
+                _fill_table()
+            finally:
+                tbl.blockSignals(False)
+
+            for cb, sel, allt, key in (
+                    (sta_filter, sta_sel, "All stations", 'sta'),
+                    (pha_filter, pha_sel, "All phases", 'iphase')):
+                cb.blockSignals(True)
+                cb.clear()
+                cb.addItem(allt)
+                cb.addItems(sorted({str(p.get(key, '')).strip()
+                                    for p in _pick_rows} - {''}))
+                _ix = cb.findText(sel)
+                cb.setCurrentIndex(_ix if _ix >= 0 else 0)
+                cb.blockSignals(False)
+
+            _rebuild_combo(select_orid=target)
+            _set_scope(orid_combo.currentData())
+
+            # Same scope → restore the snapshot on rows that still exist;
+            # new rows keep the defaults _set_scope just gave them.
+            if orid_combo.currentData() == prev_orid and snap:
+                tbl.setSortingEnabled(False)
+                _loading_az[0] = True
+                try:
+                    for i in range(tbl.rowCount()):
+                        _a = _pick_rows[_pidx(i)].get('arid')
+                        if _a is None or int(_a) not in snap:
+                            continue
+                        t_st, az_st, res = snap[int(_a)]
+                        tbl.item(i, 0).setCheckState(t_st)
+                        az_it = tbl.item(i, _AZ_COL)
+                        if (az_st is not None and az_it is not None
+                                and az_it.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+                            az_it.setCheckState(az_st)
+                        tbl.item(i, 7).setText(res)
+                finally:
+                    _loading_az[0] = False
+                    tbl.setSortingEnabled(True)
+            print(f"  location dialog: live refresh — {len(_pick_rows)} "
+                  f"arrivals, scope ORID:{orid_combo.currentData()}")
+        except RuntimeError:
+            pass   # dialog widgets already deleted
+        except Exception as e:
+            print(f"  location dialog: live refresh failed: {e}")
+
+    # AutoPick emits origin_changed (set_event) and arrivals_changed back to
+    # back — coalesce into one refresh.
+    _refresh_timer = QTimer(dlg)
+    _refresh_timer.setSingleShot(True)
+    _refresh_timer.setInterval(150)
+    _refresh_timer.timeout.connect(_refresh_from_db)
+    if s:
+        connect_until_closed(dlg, s.arrivals_changed, _refresh_timer.start)
+        connect_until_closed(dlg, s.origin_changed, _refresh_timer.start)
 
     # Clean up preview marker on close
     def _on_close(_):

@@ -5,8 +5,8 @@ title: "Geophysical Waveform Viewer (GWV): An analyst workstation for geophysica
 authors:
   - family-names: Johnson
     given-names: Gregory A.
-version: 1.0.0
-date-released: 2026-12-16
+version: 1.1.0
+date-released: 2026-12-27
 license: BSD-3-Clause
 repository-code: "https://github.com/grejohnson/GeophysicalWaveformViewer"
 url: "https://github.com/grejohnson/GeophysicalWaveformViewer"

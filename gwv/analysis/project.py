@@ -268,10 +268,20 @@ def _write_provenance(proj: Project):
 
     slots = []
     _seen_sids = set()
+    _seen_objs = set()
     for tr in unique:
+        if id(tr) in _seen_objs:
+            continue   # the same trace object listed twice — save once
+        _seen_objs.add(id(tr))
         sid = _sid(tr)
         if sid in _seen_sids:
-            continue   # skip duplicate slot_ids — only save each slot once
+            # a DIFFERENT trace sharing a slot id: give it its own id and
+            # save it — skipping it silently dropped it from provenance
+            tr._slot_id = _st._next_slot_id[0]
+            _st._next_slot_id[0] += 1
+            print(f"  provenance: duplicate slot id {sid} on "
+                  f"{tr.stats.station}.{tr.stats.channel} — re-stamped {tr._slot_id}")
+            sid = tr._slot_id
         _seen_sids.add(sid)
         sta = tr.stats.station
         chan = tr.stats.channel
@@ -522,14 +532,34 @@ def apply_provenance(prov: dict):
     # lose per-slot filter/scale state.
     _matched_ids = {id(tr) for tr in new_unique + new_hidden}
     unmatched = [tr for tr in unique if id(tr) not in _matched_ids]
+    # Fresh ids ABOVE every restored one.  (These traces already carry a
+    # load-time id counted from 1 — dsp.slot_id() only READS it — which
+    # collided with restored slots: two lanes sharing one id → one lane
+    # blank, showing the other's scale, click highlighting the other, and
+    # save then dropped the duplicate from provenance, so it recurred.)
+    _st._next_slot_id[0] = max(_st._next_slot_id[0],
+                               max((x for x in _seen_sids if isinstance(x, int)),
+                                   default=0) + 1)
     for tr in unmatched:
-        from ..dsp import slot_id as _sid_fn
-        _sid_fn(tr)   # stamps a fresh slot id if missing
+        tr._slot_id = _st._next_slot_id[0]
+        _st._next_slot_id[0] += 1
         new_unique.append(tr)
     if unmatched:
         print(f"  apply_provenance: {len(unmatched)} loaded trace(s) had no "
               f"provenance match — kept with fresh slot ids "
               f"({sorted({t.stats.station for t in unmatched})[:10]}…)")
+
+    # Safety net: every lane must own a distinct slot id
+    _ids = set()
+    for tr in new_unique + new_hidden:
+        _s = getattr(tr, '_slot_id', None)
+        if _s in _ids or _s is None:
+            tr._slot_id = _st._next_slot_id[0]
+            _st._next_slot_id[0] += 1
+            print(f"  apply_provenance: duplicate slot id {_s} on "
+                  f"{tr.stats.station}.{tr.stats.channel} — re-stamped "
+                  f"{tr._slot_id}")
+        _ids.add(tr._slot_id)
 
     if new_unique:
         _st.state["unique_traces"] = new_unique

@@ -63,6 +63,13 @@ focal mechanisms, and a complete phase-picking workflow.
     joined into one trace when the pieces overlap with identical samples or are ≤ 3 samples
     apart; real gaps and overlaps with conflicting samples stay separate and are logged
   - Channel orientation (azimuth/dip) from the station metadata is written with the data
+  - Busy or unavailable servers (HTTP 503/504) are retried after 30 s and 60 s; if the server
+    stays down the download stops, the bulletin is kept, and GWV says so
+  - **EarthScope download limits** (since Dec 2026): without an EarthScope account, waveform
+    downloads are limited to 1 GB per day per IP address (shared with everyone on the same
+    network); over the limit the server answers HTTP 429 and blocks downloads until the top of
+    the hour or midnight UTC, and GWV reports it. GWV does not yet sign in to EarthScope
+    (signed-in users get 1 TB/day); station metadata and searches are not limited
 - **ISC, FDSN, and USGS ComCat/NEIC event bulletins** — download phase picks and origins
   directly with configurable pre/post time windows; NEIC CSV import; Bulletin Compare
   dialog for side-by-side origin comparison. Waveform downloads keep each sensor's location
@@ -505,7 +512,7 @@ with hard constraints in [REQUIREMENTS.md](REQUIREMENTS.md).
 If you use GWV in published research, please cite:
 
 > Johnson, G. A. (2026). *Geophysical Waveform Viewer (GWV): An analyst workstation for
-> geophysical waveform data* (Version 1.0.0) [Computer software].
+> geophysical waveform data* (Version 1.1.0) [Computer software].
 > https://github.com/grejohnson/GeophysicalWaveformViewer
 
 ```bibtex
@@ -513,7 +520,7 @@ If you use GWV in published research, please cite:
   title   = {{Geophysical Waveform Viewer (GWV)}: An analyst workstation for geophysical waveform data},
   author  = {Johnson, Gregory A.},
   year    = {2026},
-  version = {1.0.0},
+  version = {1.1.0},
   url     = {https://github.com/grejohnson/GeophysicalWaveformViewer},
   license = {BSD-3-Clause},
 }

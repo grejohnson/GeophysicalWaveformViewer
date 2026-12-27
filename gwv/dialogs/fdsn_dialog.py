@@ -576,9 +576,17 @@ def download_data_dialog(prefill_station=None, prefill_start=None,
                         for net, sta, loc, chan, _d in chans]
                 _emit("status", f"Downloading {len(bulk)} channel(s) from {datacenter}…")
 
+                from ..datasources.fdsn_client import (
+                    is_download_limit, DOWNLOAD_LIMIT_SHORT)
                 try:
                     st = client.get_waveforms_bulk(bulk)
                 except Exception as _be:
+                    if is_download_limit(_be):
+                        # HTTP 429: blocked until the hour / midnight UTC —
+                        # hundreds of single requests would only be refused
+                        print(f"  [FDSN] download limit: {_be}")
+                        _emit("err", DOWNLOAD_LIMIT_SHORT)
+                        return
                     _dbg(1, f"[FDSN] bulk request failed ({_be}) — "
                             f"falling back to single requests")
                     st = None
@@ -594,6 +602,10 @@ def download_data_dialog(prefill_station=None, prefill_start=None,
                             st += client.get_waveforms(_bn, _bs, _bl, _bc,
                                                        _bt0, _bt1)
                         except Exception as _se:
+                            if is_download_limit(_se):
+                                print(f"  [FDSN] download limit: {_se}")
+                                _emit("err", DOWNLOAD_LIMIT_SHORT)
+                                return
                             _dbg(2, f"[FDSN] {_bn}.{_bs}.{_bl}.{_bc}: {_se}")
                         if (_i + 1) % 5 == 0:
                             _emit("status",

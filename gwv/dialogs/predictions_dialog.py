@@ -176,14 +176,19 @@ def predictions_dialog():
     model_lbl = QLabel("TauP model:")
     model_lbl.setFont(mono)
     model_row.addWidget(model_lbl)
-    model_box = QComboBox()
-    model_box.addItems(["iasp91", "ak135", "prem"])
-    model_box.setCurrentText(_pred.get_model())
+    from ..widgets.model_combo import VelocityModelCombo
+    # Shared model list; the choice is predictions' own (AutoPick uses it too)
+    model_box = VelocityModelCombo(
+        default=_pred.get_model(),
+        origin_fn=lambda: {'lat': _st.state.get("event_lat"),
+                           'lon': _st.state.get("event_lon")})
+    model_box.set_model(_pred.get_model())
     model_box.setFont(mono)
     model_box.setToolTip(
-        "1-D Earth model used for TauP travel-time predictions.\n"
+        "1-D Earth model used for TauP travel-time predictions (and AutoPick):\n"
+        "built-ins plus your saved local models.\n"
         "Group-velocity phases (Lg, Rg, ...) are model-independent.")
-    model_box.currentTextChanged.connect(_pred.set_model)
+    model_box.modelChanged.connect(_pred.set_model)
     model_row.addWidget(model_box)
     model_row.addStretch(1)
     seis_col.addLayout(model_row)

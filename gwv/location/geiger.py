@@ -73,6 +73,19 @@ _GV_PHASES = {
     "LQ": 4.4, "LR": 3.7,
     "T":  1.48,
 }
+# Local distances: TauP names the direct crustal ray by its UPGOING leg
+# ('p'/'s') and returns no Pg/P/S/Sg there (iasp91, 9.9 km source: no 'Pg'
+# inside ~1°) — every such pick was silently dropped and nearby-station
+# events failed to locate.  Request the upgoing code too; TauP sorts by
+# time, so arrs[0] is the earliest — same fold as predictions._fold_upgoing.
+_UPGOING_ALIAS = {"Pg": "p", "P": "p", "Sg": "s", "S": "s"}
+
+
+def _taup_phase_list(phase):
+    up = _UPGOING_ALIAS.get(phase)
+    return [phase, up] if up else [phase]
+
+
 # Direct / tropospheric group (constants.INFRASOUND_PHASE_GROUPS) — FK and
 # Array Analysis accept picks as 'I' by default, so all three must reach
 # the time fit; stratospheric/thermospheric returns stay excluded.
@@ -174,35 +187,40 @@ def _solve_L1(J, r, lam, n_time, max_irls=5, az_floors=None):
 # seed at the station-network centroid — rescues far-off initial origins.
 _RETRY_RMS_S = 5.0
 
-# Fixed-depth travel-time curves: (model, phase, depth) → (degs, tts) on a
-# 0.25° grid.  One TauP sweep (~720 calls) amortizes thousands of per-
-# iteration get_travel_times calls when depth is fixed.
-_TT_GRID_DEG    = 0.25
+# Fixed-depth travel-time curves: (model, phase, depth) → (degs, tts).  One
+# TauP sweep (~960 calls, ~4 s) amortizes thousands of per-iteration
+# get_travel_times calls when depth is fixed.  Nodes are dense near the
+# source, where the direct-ray curve bends hardest: a uniform 0.25° grid
+# put local (< 0.3°) predictions up to 0.5 s off.
+_TT_GRID_NODES  = np.unique(np.concatenate([
+    np.arange(0.0, 1.0, 0.01),       # local: linear error ≲ 3 ms
+    np.arange(1.0, 10.0, 0.05),      # regional
+    np.arange(10.0, 180.0 + 1e-6, 0.25)]))
 _TT_CURVE_CACHE = {}
-_TAUP_MODELS    = {}   # model name → TauPyModel (construction is ~0.5 s)
 
 
 def _taup_model(model):
-    m = _TAUP_MODELS.get(model)
-    if m is None:
-        from obspy.taup import TauPyModel
-        m = _TAUP_MODELS[model] = TauPyModel(model=model)
-    return m
+    """TauPyModel from analysis/velmodel's app-wide cache — built-ins by name,
+    saved local models (PANDA, …) from their .npz."""
+    from ..analysis.velmodel import taup_model
+    return taup_model(model)
 
 
 def _tt_curve(model, phase, depth_km):
-    key = (model, phase, round(float(depth_km), 2))
+    # model_version: a re-imported model under the same name gets new curves
+    from ..analysis.velmodel import model_version
+    key = (model, model_version(model), phase, round(float(depth_km), 2))
     cur = _TT_CURVE_CACHE.get(key)
     if cur is None:
         taup = _taup_model(model)
-        degs = np.arange(0.0, 180.0 + _TT_GRID_DEG / 2, _TT_GRID_DEG)
+        degs = _TT_GRID_NODES
         tts  = np.full(len(degs), np.nan)
         for i, dg in enumerate(degs):
             try:
                 arrs = taup.get_travel_times(
                     source_depth_in_km=max(0.0, float(depth_km)),
                     distance_in_degree=max(0.001, float(dg)),
-                    phase_list=[phase])
+                    phase_list=_taup_phase_list(phase))
                 if arrs:
                     tts[i] = min(a.time for a in arrs)
             except Exception:
@@ -219,12 +237,12 @@ def _tt_from_curve(model, phase, depth_km, dist_deg):
     bracketing node has no arrival (shadow zones stay shadow zones — never
     bridged), matching direct-TauP behavior."""
     degs, tts = _tt_curve(model, phase, depth_km)
-    x = float(dist_deg) / _TT_GRID_DEG
-    i0 = int(np.clip(np.floor(x), 0, len(degs) - 2))
+    x = float(dist_deg)
+    i0 = int(np.clip(np.searchsorted(degs, x, side='right') - 1, 0, len(degs) - 2))
     t0, t1 = tts[i0], tts[i0 + 1]
     if not (np.isfinite(t0) and np.isfinite(t1)):
         return None
-    frac = x - i0
+    frac = (x - degs[i0]) / (degs[i0 + 1] - degs[i0])
     return float(t0 + frac * (t1 - t0))
 
 
@@ -284,7 +302,7 @@ class GeigerLocator(LocatorBase):
                             source_depth_in_km=max(0.0, dep0),
                             distance_in_degree=max(0.001,
                                                    kilometers2degrees(dist_km)),
-                            phase_list=[ph])
+                            phase_list=_taup_phase_list(ph))
                         if arrs:
                             tt = arrs[0].time
                     except Exception:
@@ -302,7 +320,8 @@ class GeigerLocator(LocatorBase):
 
     def _locate_once(self, picks, stations, initial_origin, options=None):
         opts = {
-            "max_iter":       30,
+            "max_iter":       100,     # teleseismic P-only free depth needs ~60–100
+                                       # (depth/origin-time trade-off); local ≪ 30
             "damping":        0.1,
             "convergence_km": 0.1,
             "convergence_s":  0.05,
@@ -391,7 +410,7 @@ class GeigerLocator(LocatorBase):
                     arrs = taup.get_travel_times(
                         source_depth_in_km=max(0.0, o_dep),
                         distance_in_degree=max(0.001, dist_deg),
-                        phase_list=[phase],
+                        phase_list=_taup_phase_list(phase),
                     )
                     if arrs:
                         return o_time + arrs[0].time, arrs[0]
@@ -409,12 +428,14 @@ class GeigerLocator(LocatorBase):
         # ── Closed-form depth partial via TauP ray parameter ──────────────────
         def _dT_dz(arr):
             """
-            ∂T/∂z (s/km) from TauP arrival object.
-            Uses the vertical slowness: p_z = ray_param / (R * sin(takeoff))
-            where ray_param is in s/rad and R is Earth radius in km.
-            Sign: increasing depth decreases travel time for upgoing rays
-            (pP, sP) and increases it for downgoing direct phases — TauP
-            takeoff_angle handles this: >90° means upgoing at source.
+            ∂T/∂z (s/km) from the TauP arrival: minus the vertical slowness
+            at the source, η = cos(i)/v = p_h·cot(i) with p_h = ray_param /
+            r_source (s/km) and i the takeoff angle from the downward
+            vertical.  A downgoing ray (i < 90°) gets SHORTER as the source
+            deepens (∂T/∂z < 0); an upgoing one (direct p/s at local
+            distances, i > 90°) gets LONGER (∂T/∂z > 0).  (Sign was reversed
+            before 2026-12-26 — free-depth solves pushed depth the wrong way
+            and stalled; verified against TauP finite differences.)
             """
             if arr is None:
                 return 0.0
@@ -425,12 +446,9 @@ class GeigerLocator(LocatorBase):
                 sin_t    = np.sin(takeoff_r)
                 if abs(sin_t) < 1e-9:
                     return 0.0
-                # p_vertical = ray_param / (R * sin(takeoff))  [s/km]
-                p_vert = p_rad / (_R_EARTH_KM * sin_t)
-                # cos(takeoff) gives the sign and magnitude of vertical slowness
-                # For downgoing phases (takeoff < 90°): cos > 0, dT/dz > 0
-                # For upgoing phases  (takeoff > 90°): cos < 0, dT/dz < 0
-                return float(np.cos(takeoff_r) * p_vert)
+                r_src = _R_EARTH_KM - float(getattr(arr, 'source_depth', 0.0) or 0.0)
+                p_h   = p_rad / r_src                    # horizontal slowness, s/km
+                return float(-np.cos(takeoff_r) * p_h / sin_t)
             except Exception:
                 return 0.0
 

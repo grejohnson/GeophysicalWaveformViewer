@@ -270,6 +270,11 @@ def build_model(name, layers=None, bottom=None, vpvs=DEFAULT_VPVS, points=None,
                    'bottom': bottom, 'layers': layers}, f, indent=1)
     build_taup_model(tvel, output_folder=MODEL_DIR)
     _MODEL_CACHE.pop(name, None)
+    for fn in list(_BUILD_LISTENERS):
+        try:
+            fn(name)
+        except Exception as e:
+            print(f"  velmodel: build listener failed for {name}: {e}")
     return name
 
 
@@ -291,7 +296,29 @@ def model_info(name):
         return json.load(f)
 
 
+# ONE TauPyModel cache for the whole app (Locate, Predictions, AutoPick,
+# First Motion).  build_model() drops a rebuilt name from it and notifies
+# _BUILD_LISTENERS so caches derived from a model (predicted arrivals) can
+# refresh; Geiger's travel-time curves key on model_version() instead.
 _MODEL_CACHE = {}
+_BUILD_LISTENERS = []
+
+
+def add_build_listener(fn):
+    """fn(name) is called after build_model() (re)builds a model."""
+    if fn not in _BUILD_LISTENERS:
+        _BUILD_LISTENERS.append(fn)
+
+
+def model_version(name):
+    """Changes whenever a saved model is rebuilt (its .npz mtime); 0 for the
+    built-in TauP models."""
+    if name in BUILTIN:
+        return 0
+    try:
+        return os.path.getmtime(os.path.join(MODEL_DIR, _safe_name(name) + '.npz'))
+    except OSError:
+        return 0
 
 
 def taup_model(name):
@@ -301,6 +328,30 @@ def taup_model(name):
         _MODEL_CACHE[name] = TauPyModel(path if (name not in BUILTIN
                                                  and os.path.exists(path)) else name)
     return _MODEL_CACHE[name]
+
+
+def model_choices(lat=None, lon=None):
+    """[(label, name)] for a model dropdown: models tagged for the Flinn-
+    Engdahl region of (lat, lon) first, marked ★, then the rest (built-ins
+    first, then saved models).  No CRUST1/LITHO1 auto choices here."""
+    names = list_models()
+    grn, gname = -1, ""
+    if lat is not None and lon is not None:
+        try:
+            from .feregion import fe_region
+            grn, gname = fe_region(lat, lon)
+        except Exception:
+            grn, gname = -1, ""
+    tagged = [m for m in names if grn > 0 and grn in model_regions(m)]
+    pretty_name = gname
+    if tagged:
+        try:
+            from .feregion import pretty
+            pretty_name = pretty(gname)
+        except Exception:
+            pass
+    return ([(f"{m}   \u2605 {pretty_name}", m) for m in tagged]
+            + [(m, m) for m in names if m not in tagged])
 
 
 # Picked phase → the TauP ray whose takeoff belongs to it.  Pg / Pn / Sg / Sn

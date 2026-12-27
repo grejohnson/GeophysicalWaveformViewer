@@ -37,10 +37,10 @@ Bus wiring (done in app.py):
 from gwv.constants import dbg as _dbg
 import threading
 
+import time
 import pyqtgraph as pg
-from PySide6.QtCore import QRectF
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QGraphicsRectItem
+from PySide6.QtCore import QRectF, QPointF, Qt
+from PySide6.QtGui import QFont, QColor, QPen, QFontMetricsF
 
 from . import state as _st
 from .signals import _sigs_ref
@@ -175,8 +175,91 @@ _LANE_HALF_H  = 0.45                    # window rect half-height in lane units
 # Tick/label color is resolved at draw time from canvas.contrast_color() so the
 # overlay always stands out against the active waveform palette.
 
+# ── Overlay items ─────────────────────────────────────────────────────────────
+# Two persistent items draw EVERYTHING (windows; ticks + labels) for the
+# visible lanes, each in one paint pass in device pixels.  The old code
+# created one PlotDataItem + one TextItem per phase per lane and deleted /
+# recreated them on every scroll step — 160–600 items, 0.4–1.2 s per step.
+# Painting in device pixels (after resetTransform) also sidesteps Qt's
+# single-float paint precision at epoch-scale x (~1.7e9 s).
+
+class _PredOverlay(pg.GraphicsObject):
+    """kind 'win': [(x0, x1, y_lo, y_hi, rgba, label)] — filled windows with
+    a label at the top-left.  kind 'tick': [(x, y_top, y_bot, label)] —
+    vertical ticks with the label hanging centred below."""
+
+    def __init__(self, kind):
+        super().__init__()
+        self.kind = kind
+        self.items = []
+        self.color = QColor(255, 255, 255)
+        self.font = QFont("Courier", 11)
+        self._fm = QFontMetricsF(self.font)
+
+    def set_items(self, items, color=None):
+        self.items = items
+        if color is not None:
+            self.color = pg.mkColor(color)   # any form pg.mkPen accepted
+        self.update()
+
+    def boundingRect(self):
+        vb = self.getViewBox()
+        if vb is None:
+            return QRectF()
+        return vb.viewRect()            # always covers what is visible
+
+    def viewRangeChanged(self):
+        self.prepareGeometryChange()    # bounding rect follows the view
+        self.update()
+
+    def paint(self, p, *args):
+        if not self.items:
+            return
+        tr = p.transform()              # data → device (double precision)
+        p.save()
+        p.resetTransform()
+        p.setFont(self.font)
+        asc = self._fm.ascent()
+        if self.kind == 'win':
+            p.setPen(Qt.PenStyle.NoPen)
+            for x0, x1, y0, y1, rgba, _lbl in self.items:
+                a = tr.map(QPointF(x0, y1)); b = tr.map(QPointF(x1, y0))
+                p.fillRect(QRectF(a, b).normalized(), QColor(*rgba))
+            for x0, x1, y0, y1, rgba, lbl in self.items:
+                a = tr.map(QPointF(x0, y1)); b = tr.map(QPointF(x1, y0))
+                r = QRectF(a, b).normalized()
+                p.setPen(QColor(rgba[0], rgba[1], rgba[2], 230))
+                p.drawText(QPointF(r.left() + 2.0, r.top() + asc), lbl)
+        else:
+            p.setPen(QPen(self.color, 1.2))
+            for x, yt, yb, _lbl in self.items:
+                p.drawLine(tr.map(QPointF(x, yt)), tr.map(QPointF(x, yb)))
+            p.setPen(self.color)
+            for x, yt, yb, lbl in self.items:
+                b = tr.map(QPointF(x, yb))
+                w = self._fm.horizontalAdvance(lbl)
+                p.drawText(QPointF(b.x() - 0.5 * w, b.y() + asc), lbl)
+        p.restore()
+
+
+_overlay = {'win': None, 'tick': None}
+
+
+def _ensure_overlays(pw):
+    """The two overlay items on *pw* — (re)added after pw.clear() rebuilds."""
+    out = []
+    for kind, z in (('win', _PRED_Z - 1), ('tick', _PRED_Z + 1)):
+        it = _overlay[kind]
+        if it is None or it.scene() is not pw.scene():
+            it = _PredOverlay(kind)
+            it.setZValue(z)
+            pw.addItem(it)
+            _overlay[kind] = it
+        out.append(it)
+    return out
+
+
 # ── Module state ──────────────────────────────────────────────────────────────
-_items   = []    # GUI items currently on the canvas
 # One entry per station containing BOTH infrasound windows/ticks and seismic
 # ticks — drawn on every lane regardless of channel type (ground-coupled
 # infrasound on seismic and vice versa are legitimate); the per-phase
@@ -184,7 +267,12 @@ _items   = []    # GUI items currently on the canvas
 _results = {}    # sta → {"windows": [(lbl, t0, t1, rgba)], "ticks": [(phase, t)]}
 _seq     = [0]   # generation counter for async results
 _pending = set() # stations queued in an in-flight worker (avoid double-spawn)
-_taup_models = {}   # model name → TauPyModel (lazy, cached)
+# TauP models come from analysis/velmodel (one app-wide cache; saved local
+# models such as PANDA resolve to their .npz).  A rebuilt model that is the
+# current choice invalidates the predicted-arrival cache.
+def _on_model_built(name):
+    if name == _model[0]:
+        recompute()
 
 
 # ── Mode / model setters ───────────────────────────────────────────────────────
@@ -225,10 +313,14 @@ def recompute(*_):
     redraw_predictions()
 
 
-def _compute_async(trs):
+_EMIT_BATCH = 10   # stations per partial result after the visible ones
+
+
+def _compute_async(trs, first_n=None):
     """Spawn a worker computing predictions for the given (visible) traces.
 
-    Caller has already filtered out stations that are cached or pending.
+    *trs* is ordered visible-first; the first *first_n* stations are
+    emitted as soon as they are done, the rest in _EMIT_BATCH batches.
     Snapshots (sta, chan, dist_km) on the GUI thread — trace objects and
     event state must not be touched from the worker.
     """
@@ -264,12 +356,21 @@ def _compute_async(trs):
         print(f"  [PRED] compute: seq={seq} mode={mode} model={model_name} "
               f"depth={depth} stations={[j[0] for j in jobs]}")
 
+    n_first = max(1, int(first_n or len(jobs)))
+
     def _worker():
         try:
             from obspy.geodetics import kilometers2degrees
             taup = None
             results = {}
-            for sta, d in jobs:
+            done = []
+            for j_, (sta, d) in enumerate(jobs):
+                if seq != _seq[0]:
+                    # origin/mode/model changed — a newer job owns the cache
+                    if DEBUG:
+                        print(f"  [PRED] worker seq={seq} stale — stopped "
+                              f"after {j_}/{len(jobs)} stations")
+                    return
                 entry = {"windows": [], "ticks": []}
                 # Infrasound predictions — computed for every station so
                 # ground-coupled infrasound can be read on seismic lanes.
@@ -285,11 +386,8 @@ def _compute_async(trs):
                 # Seismic: TauP + group-velocity phases (every station too —
                 # air-to-ground coupling can put seismic energy on BDF lanes)
                 if taup is None:
-                    taup = _taup_models.get(model_name)
-                    if taup is None:
-                        from obspy.taup import TauPyModel
-                        taup = TauPyModel(model=model_name)
-                        _taup_models[model_name] = taup
+                    from .analysis.velmodel import taup_model
+                    taup = taup_model(model_name)
                 try:
                     arrs = taup.get_travel_times(
                         source_depth_in_km=max(0.0, depth),
@@ -318,6 +416,17 @@ def _compute_async(trs):
                 for phase, v in _GV_PHASES:
                     entry["ticks"].append((phase, t0 + d / v))
                 results[sta] = entry
+                done.append(sta)
+                # Visible lanes first, then the rest in batches — each batch
+                # is drawn as it lands; scrolling never spawns new work.
+                if (j_ + 1 == n_first or (j_ + 1 > n_first
+                        and (j_ + 1 - n_first) % _EMIT_BATCH == 0)) \
+                        and j_ + 1 < len(jobs):
+                    s_ = _sigs_ref()
+                    if s_:
+                        s_.predicts_done.emit({"seq": seq, "results": results})
+                    results = {}
+                time.sleep(0)           # yield the GIL to the GUI thread
             if DEBUG:
                 _nt = sum(len(r["ticks"]) for r in results.values())
                 _nw = sum(len(r["windows"]) for r in results.values())
@@ -335,8 +444,10 @@ def _compute_async(trs):
             if s:
                 s.err.emit(f"Predicted arrivals failed: {e}")
                 # Still emit so the pending set clears on the GUI thread
+                _done = set(done)
                 s.predicts_done.emit({"seq": seq, "results": {},
-                                      "failed": [j[0] for j in jobs]})
+                                      "failed": [j[0] for j in jobs
+                                                 if j[0] not in _done]})
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -362,36 +473,37 @@ def _on_predicts_done(payload):
 # ── Draw ───────────────────────────────────────────────────────────────────────
 
 def clear_predictions():
-    pw = _st.state.get("canvas")
-    for item in _items:
-        try:
-            if pw is not None:
-                pw.removeItem(item)
-        except Exception as e:
-            _dbg(1, f"predictions.clear_predictions swallowed: {e}")
-    _items.clear()
+    for it in _overlay.values():
+        if it is not None:
+            try:
+                it.set_items([])
+            except RuntimeError as e:          # item deleted with its scene
+                _dbg(1, f"predictions.clear_predictions swallowed: {e}")
 
 
 def redraw_predictions():
-    """(Re)draw overlay items for the lanes in the current scroll window.
+    """Refresh the overlay for the lanes in the current scroll window.
 
-    Call after every scroll/redraw (canvas hooks) — cheap, draws only
-    visible lanes from the cached _results.
+    Called after every scroll/redraw (canvas hooks).  Only rebuilds two
+    plain lists and repaints two items — cheap.  The first time a visible
+    station is missing, ONE background job computes every uncomputed
+    station (visible lanes first), so further scrolling never waits on
+    TauP.
     """
-    clear_predictions()
     pw = _st.state.get("canvas")
-    if pw is None or not any_phase_enabled():
+    if pw is None:
+        return
+    if not any_phase_enabled():
+        clear_predictions()
         return
 
     traces = _st.state["unique_traces"]
     v      = _st.state.get("scroll_pos", 0)
     n      = min(len(traces), _st.state.get("n_show", 9999))
-    font   = QFont("Courier", 11)
 
     from .plot.canvas import contrast_color
     from . import theme
-    color    = contrast_color()
-    tick_pen = pg.mkPen(color, width=1.2)
+    color = contrast_color()
     # Dark-tuned window alphas wash out on white — boost in light mode
     _a_boost = 0 if theme.is_dark() else theme.PRED_WINDOW_ALPHA_BOOST_LIGHT
 
@@ -400,6 +512,7 @@ def redraw_predictions():
         _en = sorted(p for p, on in _phase_enabled.items() if on)
         print(f"  [PRED] redraw: enabled={_en}")
 
+    wins, ticks = [], []
     missing = []   # visible traces not yet computed → lazy compute below
     for vis_idx in range(_st.VISIBLE_LANES):
         abs_idx = v + vis_idx
@@ -416,45 +529,37 @@ def redraw_predictions():
             print(f"  [PRED] redraw lane0 {sta}: "
                   f"ticks={sorted({p for p, _ in res['ticks']})}")
         offset = -(vis_idx + 1)
-
+        # Relative / Align-on-Pick: lanes are drawn at epoch − _time_shift
+        # (per trace).  The cache stays absolute UTC (AutoPick, Polarization
+        # read it) — shift only at draw time, same as pick markers.
+        sh = getattr(tr, '_time_shift', 0.0)
         for lbl, w_t0, w_t1, rgba in res["windows"]:
-            if not _phase_enabled.get(lbl, False):
-                continue
-            # Local coords small + setPos for the epoch offset: absolute
-            # epoch x (~1.4e9 s) hits single-float precision (~128 s grid)
-            # in Qt's paint path, randomly collapsing narrow rects.
-            rect = QGraphicsRectItem(
-                QRectF(0.0, -_LANE_HALF_H, w_t1 - w_t0, 2 * _LANE_HALF_H))
-            rect.setPos(w_t0, offset)
-            rect.setBrush(pg.mkBrush(*rgba[:3], min(255, rgba[3] + _a_boost)))
-            rect.setPen(pg.mkPen(None))
-            rect.setZValue(_PRED_Z - 1)
-            pw.addItem(rect)
-            _items.append(rect)
-            txt = pg.TextItem(text=lbl, color=(*rgba[:3], 230),
-                              anchor=(0.0, 0.0))
-            txt.setFont(font)
-            txt.setPos(w_t0, offset + _LANE_HALF_H)
-            txt.setZValue(_PRED_Z)
-            pw.addItem(txt)
-            _items.append(txt)
-
+            if _phase_enabled.get(lbl, False):
+                wins.append((w_t0 - sh, w_t1 - sh,
+                             offset - _LANE_HALF_H, offset + _LANE_HALF_H,
+                             (rgba[0], rgba[1], rgba[2],
+                              min(255, rgba[3] + _a_boost)), lbl))
         for phase, t in res["ticks"]:
-            if not _phase_enabled.get(phase, False):
-                continue
-            tick = pg.PlotDataItem(x=[t, t],
-                                   y=[offset, offset - _PRED_TICK_H],
-                                   pen=tick_pen)
-            tick.setZValue(_PRED_Z)
-            pw.addItem(tick)
-            _items.append(tick)
-            txt = pg.TextItem(text=phase, color=color,
-                              anchor=(0.5, 0.0))   # top-center → hangs below tick
-            txt.setFont(font)
-            txt.setPos(t, offset - _PRED_TICK_H)
-            txt.setZValue(_PRED_Z + 1)
-            pw.addItem(txt)
-            _items.append(txt)
+            if _phase_enabled.get(phase, False):
+                ticks.append((t - sh, offset, offset - _PRED_TICK_H, phase))
+
+    w_item, t_item = _ensure_overlays(pw)
+    w_item.set_items(wins)
+    t_item.set_items(ticks, color)
 
     if missing:
-        _compute_async(missing)
+        # one job for EVERY uncomputed station, visible lanes first
+        seen = {tr.stats.station for tr in missing}
+        rest = [tr for tr in traces[:n]
+                if tr.stats.station not in seen
+                and tr.stats.station not in _results
+                and tr.stats.station not in _pending
+                and not seen.add(tr.stats.station)]
+        _compute_async(missing + rest, first_n=len({t.stats.station for t in missing}))
+
+
+try:
+    from .analysis.velmodel import add_build_listener as _abl
+    _abl(_on_model_built)
+except Exception as _e:
+    print(f"  predictions: model build listener not registered: {_e}")

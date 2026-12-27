@@ -315,7 +315,8 @@ def _on_canvas_click(event):
         pick_x = pick_x + _shift
 
     # Show phase selection popup
-    phase, uncertainty, first_motion = _phase_popup(pw, ev.screenPos(), chan)
+    phase, uncertainty, first_motion = _phase_popup(pw, ev.screenPos(), chan,
+                                                    sta=sta, t=pick_x)
     if phase is None:
         return   # user cancelled
 
@@ -420,9 +421,46 @@ def _handle_right_click(ev, pw):
 
 # ── First-motion (polarity) combo ─────────────────────────────────────────────
 
-def _fm_combo(current=None):
-    """Combo of first-motion senses (FOCMEC characters; '' = none)."""
-    from .analysis.focmec import SENSE_CHOICES
+def station_has_horizontals(sta, t=None):
+    """True if a horizontal (N/E/1/2, not pressure) channel of *sta* is
+    loaded (covering epoch *t* when given)."""
+    for tr in _st.state.get("unique_traces", []):
+        if tr.stats.station != sta:
+            continue
+        ch = tr.stats.channel
+        if len(ch) < 3 or ch[1].upper() == 'D' or ch[2].upper() not in 'NE12':
+            continue
+        if t is None or (tr.stats.starttime.timestamp <= t <= tr.stats.endtime.timestamp):
+            return True
+    return False
+
+
+def fill_fm_combo(cb, current=None, phase=None, chan='', has_horizontals=True):
+    """(Re)fill a first-motion combo with only the senses readable for this
+    pick (focmec.allowed_senses).  A stored *current* value outside that set
+    stays listed — marked — so no analyst polarity silently disappears."""
+    from .analysis.focmec import SENSE_CHOICES, allowed_senses
+    ok = (set(allowed_senses(phase, chan, has_horizontals))
+          if phase is not None else {c for c, _ in SENSE_CHOICES})
+    cur = current or ''
+    cb.blockSignals(True)
+    cb.clear()
+    for code, text in SENSE_CHOICES:
+        if code in ok:
+            cb.addItem(text, code)
+        elif code == cur:
+            cb.addItem(f"{text}  (not readable for this pick)", code)
+    cb.setCurrentIndex(max(0, cb.findData(cur)))
+    cb.blockSignals(False)
+    if phase is not None and ok == {''}:
+        cb.setToolTip("No first motion can be read for this pick: P needs a\n"
+                      "vertical channel; SH/SV need the station's horizontals;\n"
+                      "other phases and pressure channels have none.")
+
+
+def _fm_combo(current=None, phase=None, chan='', has_horizontals=True):
+    """Combo of first-motion senses (FOCMEC characters; '' = none), limited
+    to what is readable for *phase* on *chan* when a phase is given."""
     cb = QComboBox()
     _bg = theme.get("BG_INPUT")
     _fg = theme.fg_for(_bg)
@@ -430,19 +468,16 @@ def _fm_combo(current=None):
         f"QComboBox {{ background:{_bg}; color:{_fg}; border:none; padding:2px; }}"
         f"QComboBox QAbstractItemView {{ background:{_bg}; color:{_fg}; }}")
     cb.setFont(QFont("Arial", 11))
-    for code, text in SENSE_CHOICES:
-        cb.addItem(text, code)
-    i = cb.findData(current or '')
-    cb.setCurrentIndex(max(i, 0))
     cb.setToolTip("First motion for focal mechanisms (FOCMEC convention,\n"
                   "facing the station with your back to the event).\n"
                   "P on the vertical; SH on the transverse; SV on the radial.")
+    fill_fm_combo(cb, current, phase, chan, has_horizontals)
     return cb
 
 
 # ── Phase popup ───────────────────────────────────────────────────────────────
 
-def _phase_popup(pw, screen_pos, chan: str) -> tuple:
+def _phase_popup(pw, screen_pos, chan: str, sta=None, t=None) -> tuple:
     """
     Show a small popup for phase selection.
     Returns (phase_str, uncertainty_or_None, first_motion_or_None), or
@@ -501,8 +536,12 @@ def _phase_popup(pw, screen_pos, chan: str) -> tuple:
     fm_cb = None
     if phenom == 'seismic':
         lay.addWidget(QLabel("First motion"))
-        fm_cb = _fm_combo()
+        _has_h = station_has_horizontals(sta, t) if sta else True
+        fm_cb = _fm_combo(phase=combo.currentText(), chan=chan, has_horizontals=_has_h)
         lay.addWidget(fm_cb)
+        # only the senses readable for the chosen phase on this channel
+        combo.currentTextChanged.connect(
+            lambda ph: fill_fm_combo(fm_cb, fm_cb.currentData(), ph, chan, _has_h))
 
     # Custom phase button
     custom_btn = QPushButton("+ Custom phase…")
@@ -1284,6 +1323,7 @@ def _on_pick_moved_factory(pick: dict):
                 **{k: v for k, v in pick.items()
                    if k not in ('item', 'label', 'drag_line')},
                 '_old_time': old_time,
+                '_new_time': new_time,
             })
 
             pick['time'] = new_time
@@ -1648,8 +1688,12 @@ def _edit_pick_dialog(pick: dict, pool: list, pw):
     fm_cb = None
     if _phenom_for_channel(_chan) == 'seismic':
         lay.addWidget(QLabel("First motion:"))
-        fm_cb = _fm_combo(pick.get('fm'))
+        _has_h = station_has_horizontals(pick.get('sta'), pick.get('time'))
+        fm_cb = _fm_combo(pick.get('fm'), phase=combo.currentText(), chan=_chan,
+                          has_horizontals=_has_h)
         lay.addWidget(fm_cb)
+        combo.currentTextChanged.connect(
+            lambda ph: fill_fm_combo(fm_cb, fm_cb.currentData(), ph, _chan, _has_h))
 
     btn_row = QWidget(); btn_row.setStyleSheet(f"background:{theme.get('BG_PANEL')};")
     br = QHBoxLayout(btn_row); br.setContentsMargins(0, 0, 0, 0)
@@ -1737,8 +1781,15 @@ def undo_pick():
         old_time = pick.get('_old_time')
         if old_time is None:
             return
+        # The entry is snapshotted BEFORE the move, so pick['time'] is the
+        # OLD time — the live pick now sits at _new_time.  Match by arid
+        # (survives load_db_picks rebuilding the pool), else sta + new time.
+        _arid = pick.get('arid')
+        _new_t = pick.get('_new_time', pick['time'])
         for p in _st._db_picks:
-                if p['sta'] == pick['sta'] and abs(p['time'] - pick['time']) < 0.01:
+                if ((_arid is not None and p.get('arid') == _arid) or
+                        (_arid is None and p['sta'] == pick['sta']
+                         and abs(p['time'] - _new_t) < 0.01)):
                     # Update DB
                     db   = _st._db[0]
                     arid = p.get('arid')
@@ -1761,7 +1812,17 @@ def undo_pick():
                     s = _sigs_ref()
                     if s:
                         s.arrivals_changed.emit()
+                    from .plot.canvas import set_status
+                    try:
+                        from obspy import UTCDateTime
+                        _ts = str(UTCDateTime(old_time))[:19]
+                    except Exception:
+                        _ts = f"{old_time:.3f}"
+                    set_status(f"Undo move: {p.get('phase', '')}  "
+                               f"{p['sta']}  →  {_ts}")
                     return
+        print(f"  undo move: no live pick found for {pick.get('sta')} "
+              f"arid={_arid}")
 
     elif action == 'delete':
         # Undo a delete = re-add it

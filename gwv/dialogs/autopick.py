@@ -11,15 +11,23 @@ For the active origin, every in-scope station × phase gets:
   2. a filter bank (0.5-1.5, 1-3, 2-4, 3-6, 4-8, 6-9 Hz, each band
      capped at 0.8·Nyquist), zero-phase,
   3. per band: classic STA/LTA characteristic function; adaptive
-     threshold = median + k·MAD of the CF over the noise window;
-     bands compete on MAD-normalized SNR (dimensionless, station- and
-     band-independent — one global k, no per-station tuning),
-  4. AIC (Maeda) onset refinement on the winning band,
-  5. an arrival row (auth='AutoPick', snr, deltim scaled by SNR) and an
+     threshold = median + k·MAD of the CF over the noise window; every
+     run above threshold is a candidate onset,
+  4. per candidate: AIC (Maeda) onset refinement, then a real-SNR check:
+     signal rms (SNR_SIG_LEN after the onset) / pre-onset noise rms
+     (SNR_NOISE_LEN ending SNR_NOISE_GAP before it), same band — the 3C
+     ring's definition.  Below min SNR → dropped.  The winner across all
+     bands maximises SNR·exp(−|t − t_pred|/PRED_TAU) — near the
+     prediction, not merely the biggest peak in the window,
+  5. an arrival row (auth='AutoPick', snr = real SNR, deltim) and an
      assoc row (arid→orid, phase, timeres vs the model prediction).
      By default assocs go to a new same-hypocenter 'AutoPick' origin so
      bulletin origins keep a clean pedigree for Compare Bulletins; the
      scope dialog can opt into associating to the loaded origin instead.
+
+Pressure sensors (SEED instrument code 'D': BDF, HDF, hydrophones) are
+picked ONLY for pressure phases (infrasound I…, hydroacoustic T); with
+none selected they are skipped outright.
 
 Scope: the loaded origin × selected-or-all stations × the phases chosen
 in the up-front scope dialog (seeded from the enabled phase gates) — or,
@@ -65,8 +73,10 @@ BANDS         = [(0.5, 1.5), (1.0, 3.0), (2.0, 4.0),
 NYQ_FRAC      = 0.8      # cap band top at 0.8·Nyquist
 NOISE_WIN     = 600.0    # s of pre-arrival noise (phase-relative)
 MIN_NOISE     = 60.0     # s — below this, degrade to fixed threshold
-SEARCH_BEFORE = 15.0     # s search window opens before prediction
-SEARCH_AFTER  = 45.0     # s search window closes after prediction
+SEARCH_BEFORE = 5.0      # s search window opens before prediction
+SEARCH_AFTER  = 5.0      # s search window closes after prediction
+                         # (was −15/+45: the picker grabbed noise bursts
+                         # and late Lg coda; widen per run in the dialog)
 # Phase bookkeeping (2026-10-31, after Shawville: Lg/Sn landed on the P onset,
 # Pn was picked where it arrives after Pg):
 _SAME_PHASE   = {'Lg': 'Sg', 'Sg': 'Lg'}          # Lg ≡ Sg in GWV — naming only
@@ -95,6 +105,13 @@ AIC_POST      = 1.0      # s after trigger fed to AIC
 DELTIM_MIN    = 0.05     # s
 DELTIM_MAX    = 1.0      # s
 MIN_WIN       = 5.0      # s: _pick_phase needs a search window this long
+MIN_SNR_DEFAULT = 2.0    # real SNR (rms after / rms before onset) to keep a pick
+SNR_SIG_LEN   = 2.0      # s of signal after the onset
+SNR_NOISE_LEN = 5.0      # s of noise before the onset (3C ring: NOISE_LEN)
+SNR_NOISE_GAP = 0.2      # s gap between noise window and onset (3C ring)
+PRED_TAU      = 2.0      # s: prediction prior — candidates score
+                         #    SNR·exp(−|t − t_pred|/PRED_TAU)
+MAX_RUNS      = 12       # threshold runs examined per band (nearest first)
 
 
 # ── Physical guardrails (AutoPick only — analyst picks are the analyst's
@@ -197,6 +214,12 @@ def _wave_type(name: str):
     return c if c in ('P', 'S') and name not in ('Rg', 'LQ', 'LR', 'T', 'I') else None
 
 
+def _pressure_phase(name: str) -> bool:
+    """Phases a pressure sensor can record: infrasound (I, Iw, Is, It, …)
+    and hydroacoustic T.  Everything else is seismic."""
+    return name.startswith('I') or name == 'T'
+
+
 def _guard_phase(phase: str, preds: dict, delta: float, depth: float) -> dict:
     """Can *phase* be AutoPicked here?  {'phase', 'time'[, 'note']} — the
     label may change near the crossover (first-predicted name wins) — or
@@ -282,11 +305,8 @@ def _predict_times(dist_km: float) -> dict:
     t0    = float(_st.state["event_time"])
     depth = float(_st.state.get("event_depth") or 0.0)
     model_name = _pred.get_model()
-    taup = _pred._taup_models.get(model_name)
-    if taup is None:
-        from obspy.taup import TauPyModel
-        taup = TauPyModel(model=model_name)
-        _pred._taup_models[model_name] = taup
+    from ..analysis.velmodel import taup_model
+    taup = taup_model(model_name)      # shared cache; local models resolve too
 
     out = {}
     try:
@@ -326,10 +346,12 @@ def _phase_universe() -> list:
 
 def _pick_phase(tr, t_pred: float, k_mad: float,
                 search_before: float = SEARCH_BEFORE,
-                search_after: float = SEARCH_AFTER):
+                search_after: float = SEARCH_AFTER,
+                min_snr: float = MIN_SNR_DEFAULT):
     """Multi-band STA/LTA + AIC pick around one predicted arrival.
 
-    Returns dict(time, snr_norm, snr_raw, band, deltim, degraded) or
+    Returns dict(time, snr, snr_norm, snr_raw, band, deltim, degraded) —
+    snr = real amplitude SNR (signal rms / pre-onset noise rms) — or
     dict(error=...) when no band produced a pick.
     """
     from obspy.signal.trigger import classic_sta_lta, aic_simple
@@ -363,6 +385,11 @@ def _pick_phase(tr, t_pred: float, k_mad: float,
         return {'error': 'search window shorter than LTA warm-up'}
 
     best = None
+    best_rej = None          # highest real SNR among bands that failed min_snr
+    i_pred = (t_pred - seg_t0) * sr
+    n_gap = int(round(SNR_NOISE_GAP * sr))
+    n_noise = int(round(SNR_NOISE_LEN * sr))
+    n_sig = int(round(SNR_SIG_LEN * sr))
     for lo, hi in BANDS:
         hi_eff = min(hi, NYQ_FRAC * fN)
         if hi_eff <= lo * 1.1:
@@ -384,52 +411,81 @@ def _pick_phase(tr, t_pred: float, k_mad: float,
         cf_srch  = cf[i_s0:i_s1]
         if not len(cf_srch):
             continue
-        i_pk   = int(np.argmax(cf_srch)) + i_s0
-        pk     = float(cf[i_pk])
-
         if degraded or len(cf_noise) < int(10.0 * sr):
             # Fixed-threshold fallback: pseudo-normalize against threshold
-            thresh   = FIXED_THRESH
-            snr_norm = pk / FIXED_THRESH * k_mad
+            thresh = FIXED_THRESH
+            med, mad = 0.0, FIXED_THRESH / k_mad
         else:
             med = float(np.median(cf_noise))
             mad = float(np.median(np.abs(cf_noise - med)))
             if mad <= 0:
                 mad = max(1e-6, float(np.std(cf_noise)))
-            thresh   = med + k_mad * mad
-            snr_norm = (pk - med) / mad
-        if pk < thresh:
+            thresh = med + k_mad * mad
+
+        # Every run above threshold is a candidate onset (trigger = its
+        # first crossing).  Each is AIC-refined and SNR-checked, and the
+        # winner across ALL bands maximises SNR·exp(−|t − t_pred|/PRED_TAU):
+        # the biggest CF peak in the window was often a noise burst or the
+        # Lg coda maximum, while a pure nearest-onset rule let a marginal
+        # noise crossing just ahead of a strong arrival win.
+        above = np.flatnonzero(cf_srch >= thresh)
+        if not len(above):
             continue
+        brk = np.diff(above) > 1
+        starts = above[np.r_[True, brk]]
+        ends = above[np.r_[brk, True]]
+        d = b.data.astype(np.float64)
+        order = np.argsort(np.abs(starts + i_s0 - i_pred))[:MAX_RUNS]
+        for k in order:
+            i_trig = int(starts[k] + i_s0)
+            pk = float(np.max(cf_srch[starts[k]:ends[k] + 1]))
+            snr_norm = (pk - med) / mad
 
-        # Trigger onset: first threshold crossing of the run containing peak
-        i_trig = i_pk
-        while i_trig > i_s0 and cf[i_trig - 1] >= thresh:
-            i_trig -= 1
+            # AIC (Maeda) onset refinement on this band
+            i_a0 = max(0, i_trig - int(AIC_PRE * sr))
+            i_a1 = min(b.stats.npts, i_trig + int(AIC_POST * sr))
+            i_on = i_trig
+            try:
+                if i_a1 - i_a0 > 10:
+                    aic  = aic_simple(d[i_a0:i_a1])
+                    i_on = i_a0 + int(np.argmin(aic))
+            except Exception as e:
+                print(f"  [AUTOPICK] AIC refine failed, using trigger onset: {e}")
 
-        if best is None or snr_norm > best['snr_norm']:
-            best = {'snr_norm': snr_norm, 'snr_raw': pk, 'band': (lo, hi_eff),
-                    'i_trig': i_trig, 'trace': b}
+            # Real SNR: rms after the onset / rms of the noise just before
+            # it, same band (the 3C ring's definition) — a CF crossing alone
+            # is cleared by any transient in a quiet band.
+            n1 = i_on - n_gap
+            n0 = n1 - n_noise
+            s1 = min(len(d), i_on + n_sig)
+            if n0 < 0 or s1 - i_on < max(3, n_sig // 4):
+                continue
+            nrms = float(np.sqrt(np.mean(d[n0:n1] ** 2)))
+            srms = float(np.sqrt(np.mean(d[i_on:s1] ** 2)))
+            snr = srms / nrms if nrms > 0 else 0.0
+            dt = (i_on - i_pred) / sr
+            if snr < min_snr:
+                if best_rej is None or snr > best_rej[0]:
+                    best_rej = (snr, lo, hi_eff, dt)
+                continue
+            score = snr * np.exp(-abs(dt) / PRED_TAU)
+            if best is None or score > best['score']:
+                best = {'snr': snr, 'snr_norm': snr_norm, 'snr_raw': pk,
+                        'band': (lo, hi_eff), 'i_on': i_on, 'score': score}
 
     if best is None:
+        if best_rej is not None:
+            r_, lo_, hi_, dt_ = best_rej
+            return {'error': f'onset below SNR {min_snr:g} (best {r_:.1f} '
+                             f'in {lo_:g}-{hi_:g} Hz at {dt_:+.1f} s)'}
         return {'error': 'no band above threshold'}
 
-    # AIC (Maeda) onset refinement on the winning band
-    b      = best['trace']
-    i_trig = best['i_trig']
-    i_a0   = max(0, i_trig - int(AIC_PRE * sr))
-    i_a1   = min(b.stats.npts, i_trig + int(AIC_POST * sr))
-    i_on   = i_trig
-    try:
-        if i_a1 - i_a0 > 10:
-            aic  = aic_simple(b.data[i_a0:i_a1].astype(np.float64))
-            i_on = i_a0 + int(np.argmin(aic))
-    except Exception as e:
-        print(f"  [AUTOPICK] AIC refine failed, using trigger onset: {e}")
-
+    i_on = best['i_on']
     t_pick = seg_t0 + i_on / sr
     deltim = float(np.clip(k_mad / best['snr_norm'], DELTIM_MIN, DELTIM_MAX))
     return {
         'time':     t_pick,
+        'snr':      best['snr'],
         'snr_norm': best['snr_norm'],
         'snr_raw':  best['snr_raw'],
         'band':     best['band'],
@@ -441,11 +497,13 @@ def _pick_phase(tr, t_pred: float, k_mad: float,
 # ── Scope dialog ───────────────────────────────────────────────────────────────
 
 def _scope_dialog(parent, orid, sta_traces, sel_active,
-                  n_origins=1, auth_counts=None, chan_ids=()):
+                  n_origins=1, auth_counts=None, chan_ids=(), seed_origins=()):
     """Up-front scope/selection dialog. Returns
     (phases, update_own, k_mad, new_origin, all_origins, del_auths,
-    search_before, search_after, chan_id) or None on cancel — chan_id is
-    one NET.STA.LOC.CHAN to pick on only, or None for all channels."""
+    search_before, search_after, chan_id, min_snr, seed_orid) or None on
+    cancel — chan_id is one NET.STA.LOC.CHAN to pick on only, or None for
+    all channels; seed_orid = the origin whose hypocenter drives the
+    predictions (any origin in the project, default the active one)."""
     from .. import predictions as _pred
     from PySide6.QtWidgets import QGroupBox
 
@@ -456,14 +514,44 @@ def _scope_dialog(parent, orid, sta_traces, sel_active,
     lay = QVBoxLayout(dlg)
     lay.setSpacing(8)
 
-    ev_t = UTCDateTime(float(_st.state["event_time"]))
-    hdr = QLabel(
-        f"Origin  ORID:{orid}   {_st.state['event_lat']:.3f}°, "
-        f"{_st.state['event_lon']:.3f}°, "
-        f"{float(_st.state.get('event_depth') or 0.0):g} km\n"
-        f"{str(ev_t)[:19]}")
-    hdr.setFont(QFont("Courier", 12, QFont.Weight.Bold))
-    lay.addWidget(hdr)
+    # Seed origin: ANY origin in the project (1, 2, 3, 4 …) — its hypocenter
+    # and time drive the predicted windows.  Default: the active origin.
+    seed_list = sorted(seed_origins or [], key=lambda o: int(o['orid']))
+    if not any(int(o['orid']) == int(orid) for o in seed_list):
+        seed_list.insert(0, {'orid': orid, 'lat': _st.state['event_lat'],
+                             'lon': _st.state['event_lon'],
+                             'depth': _st.state.get('event_depth') or 0.0,
+                             'time': _st.state['event_time'], 'auth': ''})
+    seed_row = QWidget(); sd_lay = QHBoxLayout(seed_row)
+    sd_lay.setContentsMargins(0, 0, 0, 0)
+    seed_lbl = QLabel("Seed origin:")
+    seed_lbl.setFont(QFont("Arial", 12, QFont.Weight.Bold))
+    seed_cb = QComboBox(); seed_cb.setFont(QFont("Courier", 12))
+    for o in seed_list:
+        try:
+            _ts = str(UTCDateTime(float(o['time'])))[:19]
+        except Exception:
+            _ts = "?"
+        _au = (o.get('auth') or '').strip()
+        seed_cb.addItem(
+            f"ORID:{int(o['orid'])}  {float(o['lat']):.3f}°, {float(o['lon']):.3f}°, "
+            f"{float(o.get('depth') or 0.0):g} km  {_ts}"
+            + (f"  [{_au}]" if _au else "")
+            + ("  (active)" if int(o['orid']) == int(orid) else ""),
+            int(o['orid']))
+    seed_cb.setCurrentIndex(max(0, seed_cb.findData(int(orid))))
+    seed_cb.setToolTip(
+        "Origin whose hypocenter and time set the predicted arrival windows.\n"
+        "Any origin in the project can seed the run; choosing one other than\n"
+        "the active origin makes it the active origin first.")
+    _cb_bg0 = theme.get("BG_INPUT")
+    seed_cb.setStyleSheet(
+        f"QComboBox {{ background:{_cb_bg0}; color:{theme.fg_for(_cb_bg0)}; "
+        f"border:none; padding:3px; }}"
+        f"QComboBox QAbstractItemView {{ background:{_cb_bg0}; "
+        f"color:{theme.fg_for(_cb_bg0)}; }}")
+    sd_lay.addWidget(seed_lbl); sd_lay.addWidget(seed_cb, 1)
+    lay.addWidget(seed_row)
 
     # Station scope: all channels (one per station, vertical preferred) or
     # exactly one NET.STA.LOC.CHAN — e.g. IU.COLA.10.BHZ, not .00
@@ -502,7 +590,7 @@ def _scope_dialog(parent, orid, sta_traces, sel_active,
         f"padding:0 4px; color:{theme.get('ACCENT')}; }}")
 
     # Scope: this origin only, or all loaded origins (multi-event bulk run)
-    this_rb = QRadioButton(f"This origin only (ORID:{orid})")
+    this_rb = QRadioButton(f"Seed origin only (ORID:{orid})")
     all_rb  = QRadioButton(f"All loaded origins ({n_origins})")
     this_rb.setChecked(True)
     if n_origins > 1:
@@ -622,16 +710,21 @@ def _scope_dialog(parent, orid, sta_traces, sel_active,
     new_rb.setChecked(True)
     lay.addWidget(assoc_gb)
 
-    def _assoc_labels(all_on):
+    def _assoc_labels(_x=None):
+        all_on = all_rb.isChecked()
+        so = seed_cb.currentData()
+        seed_cb.setEnabled(not all_on)     # bulk run seeds each origin itself
+        this_rb.setText(f"Seed origin only (ORID:{so})")
         if all_on:
             new_rb.setText(f"New '{AUTH}' origin per event "
                            "(same hypocenter as each origin)")
             cur_rb.setText("Each loaded origin (mix pedigrees)")
         else:
             new_rb.setText(
-                f"New '{AUTH}' origin (same hypocenter as ORID:{orid})")
-            cur_rb.setText(f"Current origin ORID:{orid} (mix pedigrees)")
+                f"New '{AUTH}' origin (same hypocenter as ORID:{so})")
+            cur_rb.setText(f"Seed origin ORID:{so} (mix pedigrees)")
     all_rb.toggled.connect(_assoc_labels)
+    seed_cb.currentIndexChanged.connect(_assoc_labels)
 
     k_row = QWidget()
     kr = QHBoxLayout(k_row)
@@ -646,6 +739,21 @@ def _scope_dialog(parent, orid, sta_traces, sel_active,
         f"QDoubleSpinBox {{ background:{_in_bg}; color:{_in_fg}; "
         f"border:none; padding:2px; }}")
     kr.addWidget(k_spin)
+    kr.addSpacing(12)
+    kr.addWidget(QLabel("Min SNR:"))
+    snr_spin = QDoubleSpinBox()
+    snr_spin.setRange(1.0, 100.0)
+    snr_spin.setSingleStep(0.5)
+    snr_spin.setDecimals(1)
+    snr_spin.setValue(MIN_SNR_DEFAULT)
+    snr_spin.setStyleSheet(k_spin.styleSheet())
+    snr_spin.setToolTip(
+        "Real signal-to-noise ratio a pick must reach: rms of the\n"
+        f"{SNR_SIG_LEN:g} s after the onset over rms of the {SNR_NOISE_LEN:g} s "
+        "before it,\nsame band (as the 3C Polarization Ring).  Below this "
+        "the station\ngets no pick instead of a noise burst.  Stored as "
+        "arrival.snr.")
+    kr.addWidget(snr_spin)
     kr.addStretch()
     lay.addWidget(k_row)
 
@@ -676,8 +784,8 @@ def _scope_dialog(parent, orid, sta_traces, sel_active,
         _sp.setStyleSheet(_spin_style)
         _sp.setToolTip(
             "Onset search window around the predicted arrival time.\n"
-            "Tighten the +after side (e.g. +10 s) at local/regional\n"
-            "distances so the picker cannot grab S instead of P.")
+            "The onset NEAREST the prediction is picked.  Widen it when\n"
+            "the origin is poor; a P window never reaches S regardless.")
     swr.addStretch()
     lay.addWidget(sw_row)
 
@@ -707,14 +815,16 @@ def _scope_dialog(parent, orid, sta_traces, sel_active,
     return (phases, upd_cb.isChecked(), float(k_spin.value()),
             new_rb.isChecked(), all_rb.isChecked(), del_auths,
             float(before_spin.value()), float(after_spin.value()),
-            chan_cb.currentData())
+            chan_cb.currentData(), float(snr_spin.value()),
+            seed_cb.currentData())
 
 
 # ── Per-origin picking core ────────────────────────────────────────────────────
 
 def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
                  stored, updated, skipped, failed, prog='', tag='',
-                 search_before=SEARCH_BEFORE, search_after=SEARCH_AFTER):
+                 search_before=SEARCH_BEFORE, search_after=SEARCH_AFTER,
+                 min_snr=MIN_SNR_DEFAULT):
     """Pick all *phases* on *sta_traces* for one origin.
 
     The origin's hypocenter/time must already be in state (event_lat/lon/
@@ -737,6 +847,7 @@ def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
 
     from ..picks import _multi_loc_keys, arrival_chan
     from ..datasources.wfdisc_source import split_chan_loc
+    from ..constants import is_pressure_chan
     _multi = _multi_loc_keys()
     n_hit = 0
     n_sta = len(sta_traces)
@@ -761,7 +872,16 @@ def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
         tr1 = float(tr.stats.endtime)
 
         # ── Which phases to pick at this station ──────────────────────
-        phs, preds, notes = _resolve_first(phases, preds, delta, depth)
+        # Pressure sensors record only pressure phases (infrasound / T) —
+        # never Pg/Lg/First P on a BDF/HDF channel.
+        sta_phases = phases
+        if is_pressure_chan(tr.stats.channel):
+            sta_phases = [p for p in phases if _pressure_phase(p)]
+            if not sta_phases:
+                skipped.append((sta, '-', tag + f'{tr.stats.channel}: pressure '
+                                'sensor — no infrasound/T phase selected'))
+                continue
+        phs, preds, notes = _resolve_first(sta_phases, preds, delta, depth)
         for ph_, why_ in notes:
             skipped.append((sta, ph_, tag + why_))
         want = []
@@ -847,7 +967,8 @@ def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
                                 f'neighbouring wave type — too close to pick '
                                 f'automatically'))
                 continue
-            r = _pick_phase(tr, t_pred, k_mad, t_pred - lo, hi - t_pred)
+            r = _pick_phase(tr, t_pred, k_mad, t_pred - lo, hi - t_pred,
+                            min_snr=min_snr)
             if 'error' in r:
                 skipped.append((sta, phase, tag + r['error']))
                 continue
@@ -887,7 +1008,7 @@ def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
                     continue
             timeres = r['time'] - t_pred
             lo, hi = r['band']
-            info = (f"{tag}{lo:g}-{hi:g} Hz  snr={r['snr_norm']:.1f}"
+            info = (f"{tag}{lo:g}-{hi:g} Hz  snr={r['snr']:.1f}"
                     f"{' (degraded)' if r['degraded'] else ''}  "
                     f"res={timeres:+.2f}s")
             try:
@@ -896,13 +1017,13 @@ def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
                     db.update_arrival_time(arid, round(r['time'], 3))
                     db.update_pick(arid,
                                    deltim=round(r['deltim'], 3),
-                                   snr=round(r['snr_raw'], 3),
+                                   snr=round(r['snr'], 3),
                                    chan=chan)
                     db.update_detection(arid,
                                         time=round(r['time'], 3),
                                         chan=chan,
                                         filter=f"BP {lo:g}-{hi:g} Hz",
-                                        snr=round(r['snr_raw'], 3))
+                                        snr=round(r['snr'], 3))
                     updated.append((sta, phase, info))
                 else:
                     arid = db.add_pick(
@@ -910,7 +1031,7 @@ def _pick_origin(db, sta_traces, phases, update_own, k_mad, target_orid,
                         time_epoch=round(r['time'], 3),
                         phase=phase,
                         uncertainty=round(r['deltim'], 3),
-                        snr=round(r['snr_raw'], 3),
+                        snr=round(r['snr'], 3),
                         auth=AUTH,
                         filt=f"BP {lo:g}-{hi:g} Hz",
                         state='d',
@@ -939,11 +1060,20 @@ def run_autopick():
         set_status('AutoPick: no database open.')
         return
     orid = _st.state.get("orid")
-    if (orid is None or _st.state.get("event_lat") is None
-            or _st.state.get("event_lon") is None
-            or _st.state.get("event_time") is None):
-        set_status('AutoPick: load an origin first (Origin button or Set Event).')
-        return
+    try:
+        all_db_origins = db.get_origins()
+    except Exception:
+        all_db_origins = []
+    active_ok = not (orid is None or _st.state.get("event_lat") is None
+                     or _st.state.get("event_lon") is None
+                     or _st.state.get("event_time") is None)
+    if not active_ok:
+        if not all_db_origins:
+            set_status('AutoPick: load an origin first (Origin button or Set Event).')
+            return
+        # no active origin, but the project has some — the dialog defaults
+        # to the lowest orid; nothing is activated unless the run goes ahead
+        orid = int(min(all_db_origins, key=lambda o: int(o['orid']))['orid'])
     traces = _st.state.get("unique_traces", [])
     if not traces:
         set_status('AutoPick: no traces loaded.')
@@ -988,20 +1118,40 @@ def run_autopick():
     chan_ids = sorted({tr.id for tr in pool})
     scope = _scope_dialog(parent, orid, sta_traces, sel_active,
                           n_origins=len(origins), auth_counts=auth_counts,
-                          chan_ids=chan_ids)
+                          chan_ids=chan_ids, seed_origins=all_db_origins)
     if scope is None:
         set_status('AutoPick: cancelled.')
         return
     (phases, update_own, k_mad, new_origin, all_origins, del_auths,
-     search_before, search_after, chan_id) = scope
+     search_before, search_after, chan_id, min_snr, seed_orid) = scope
+    if (not all_origins and seed_orid is not None
+            and (not active_ok or int(seed_orid) != int(orid))):
+        # Seed from another origin: make it the active one (predictions,
+        # event bar and the picker all read the active hypocenter)
+        _so = next((o for o in all_db_origins
+                    if int(o['orid']) == int(seed_orid)), None)
+        if _so is None:
+            set_status(f'AutoPick: seed ORID:{seed_orid} not found.')
+            return
+        from ..actions import set_event
+        set_event(lat=float(_so['lat']), lon=float(_so['lon']),
+                  time=float(_so['time']),
+                  label=_st.state.get('event_label', ''),
+                  depth=float(_so.get('depth') or 0.0), orid=int(seed_orid))
+        _bar = _st._event_bar[0]
+        if _bar is not None:
+            _bar.refresh()
+        print(f"  [AUTOPICK] seed origin ORID:{seed_orid} "
+              f"(was {'ORID:' + str(orid) if active_ok else 'no active origin'})")
+        orid = int(seed_orid)
     if chan_id:
         # One NET.STA.LOC.CHAN only — both single- and all-origin runs
         pool = [tr for tr in pool if tr.id == chan_id]
         # Single origin: the lane spanning the origin time (latest start =
         # the window cut for this origin, as the all-origins run does)
-        _t = float(_st.state["event_time"])
-        _span = [tr for tr in pool if float(tr.stats.starttime) <= _t
-                 <= float(tr.stats.endtime)]
+        _t = _st.state.get("event_time")
+        _span = ([tr for tr in pool if float(tr.stats.starttime) <= float(_t)
+                  <= float(tr.stats.endtime)] if _t is not None else [])
         _one = (max(_span, key=lambda tr: float(tr.stats.starttime))
                 if _span else (pool[0] if pool else None))
         sta_traces = ({(_one.stats.station, (_one.stats.location or '').strip()): _one}
@@ -1065,13 +1215,14 @@ def run_autopick():
 
             print(f"  [AUTOPICK] orid={orid} target_orid={target_orid} "
                   f"stations={sorted(sta_traces)} "
-                  f"phases={phases} k={k_mad:g} update_own={update_own} "
+                  f"phases={phases} k={k_mad:g} min_snr={min_snr:g} "
+                  f"update_own={update_own} "
                   f"window=-{search_before:g}/+{search_after:g}s")
 
             n_hit = _pick_origin(db, sta_traces, phases, update_own, k_mad,
                                  target_orid, stored, updated, skipped,
                                  failed, search_before=search_before,
-                                 search_after=search_after)
+                                 search_after=search_after, min_snr=min_snr)
             if new_origin and target_orid != orid and n_hit == 0:
                 _cleanup_orphan(target_orid)
 
@@ -1153,7 +1304,7 @@ def run_autopick():
                         prog=f'origin {i + 1}/{len(origins)}  ',
                         tag=f'ORID:{target}  ',
                         search_before=search_before,
-                        search_after=search_after)
+                        search_after=search_after, min_snr=min_snr)
                     n_run += 1
                     if new_origin and target != o_orid and n_hit == 0:
                         _cleanup_orphan(target)
