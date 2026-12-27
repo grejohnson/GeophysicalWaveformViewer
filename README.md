@@ -11,8 +11,8 @@
 ## Overview
 
 GWV is a desktop application for interactive analysis of geophysical waveform data: seismic,
-infrasound and hydroacoustic recordings, audio (`.wav`), and any other format ObsPy can read
-— new formats (e.g. DAS) can be added through its data-source registry. It combines a
+infrasound and hydroacoustic recordings, audio (`.wav`), and any other format ObsPy can read.
+It combines a
 waveform record section with a CSS 3.0 database, a station map, FK beamforming, PSD
 estimation, event location, amplitude measurement, 3-component polarization analysis,
 infrasound array analysis, waveform cross-correlation and family clustering, first-motion
