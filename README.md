@@ -286,7 +286,7 @@ focal mechanisms, and a complete phase-picking workflow.
   moment tensors/mechanisms can be fetched for comparison
 
 ### Event Location
-- **Geiger's iterative** locator (seismic TauP + infrasound celerity + group velocity)
+- **Geiger's iterative** locator (seismic TauP + infrasound celerity + group velocity); TauP built-ins or imported local 1-D velocity models
 - L2 damped least squares and L1 IRLS norms; optional back-azimuth constraints (Mendecki)
 - Mixed-phenomenology picks supported in a single location run
 - Adaptive damping, backtracking line search, automatic depth floor at 0 km
@@ -323,7 +323,7 @@ focal mechanisms, and a complete phase-picking workflow.
   supports VEL / DISP / ACC / PRESSURE output units; StationXML via FDSN or file. Loading
   StationXML also writes each loaded channel's orientation and depth into `sitechan`
   (session copy — kept on Save Project), so 3C rotation works without a re-download
-- **Predicted arrivals**: TauP seismic phases (iasp91 / ak135 / prem) and infrasound
+- **Predicted arrivals**: TauP seismic phases (iasp91 / ak135 / prem or an imported local 1-D model) and infrasound
   celerity models (Kulichkov windows, IDC-style range-bin celerities). TauP's generic `P` / `S`
   are shown only where they are a separate arrival (e.g. the upper-mantle P beyond ~15°);
   where they coincide with Pg / Pn (Sn) only those names are drawn
